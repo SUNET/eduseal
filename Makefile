@@ -228,7 +228,7 @@ clean-apt-cache:
 diagram:
 	plantuml docs/diagrams/*.puml
 
-vscode: central-sync-install tools-install
+vscode: central-sync-install
 	$(info Install APT packages)
 	sudo apt-get update && sudo apt-get install -y \
 		protobuf-compiler \
@@ -237,6 +237,7 @@ vscode: central-sync-install tools-install
 		python3.13-venv \
 		pipx \
 		plantuml
+	$(MAKE) tools-install
 	$(info Install go packages)
 	go install github.com/swaggo/swag/cmd/swag@latest && \
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
