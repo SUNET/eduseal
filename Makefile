@@ -2,6 +2,7 @@
 
 PYTHON_DIRS			= src
 COMPOSE_FILES		= docker-compose.yaml
+CENTRAL_SKIP		= test
 
 NAME 					:= eduseal
 LDFLAGS                 := -ldflags "-w -s --extldflags '-static'"
@@ -129,10 +130,10 @@ docker-push: docker-push-apigw docker-push-sealer-lunahsm docker-push-sealer-sof
 DOCKER_IMAGES := apigw sealer_lunahsm sealer_softhsm validator queue
 
 docker-tag:
-	$(foreach i,$(DOCKER_IMAGES),docker tag docker.sunet.se/eduseal/$(i):$(VERSION) docker.sunet.se/eduseal/$(i):$(NEWTAG);)
+	set -e; $(foreach i,$(DOCKER_IMAGES),docker tag docker.sunet.se/eduseal/$(i):$(VERSION) docker.sunet.se/eduseal/$(i):$(NEWTAG);)
 
 docker-pull:
-	$(foreach i,$(DOCKER_IMAGES),docker pull docker.sunet.se/eduseal/$(i):$(VERSION);)
+	set -e; $(foreach i,$(DOCKER_IMAGES),docker pull docker.sunet.se/eduseal/$(i):$(VERSION);)
 
 docker-push-apigw:
 	$(info Pushing docker images)
