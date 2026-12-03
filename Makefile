@@ -43,7 +43,7 @@ create_nats_volumes:
 	docker volume create nats3
 
 ifndef VERSION
-VERSION := latest
+VERSION := dev
 endif
 
 GIT_COMMIT := $(shell git rev-parse --short HEAD)
