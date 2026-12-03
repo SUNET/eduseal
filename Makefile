@@ -4,6 +4,7 @@ PYTHON_DIRS			= src
 COMPOSE_FILES		= docker-compose.yaml
 CENTRAL_SKIP		= test test-coverage
 PYTHON_TOOLS		= ruff bandit pip-audit
+GOSEC_EXCLUDE_DIRS	= internal/gen
 
 NAME 					:= eduseal
 LDFLAGS                 := -ldflags "-w -s --extldflags '-static'"
@@ -11,7 +12,7 @@ VENV					:= .venv
 PYTHON					:= $(VENV)/bin/python
 PIPSYNC					:= $(VENV)/bin/pip-sync --index-url https://pypi.sunet.se/simple --python-executable $(PYTHON)
 
-test: test-verifier test-datastore
+test: test-verifier go-test
 
 test-verifier: $(VENV)
 	$(info Testing verifier)
@@ -19,10 +20,6 @@ test-verifier: $(VENV)
 
 test-coverage: $(VENV)
 	PYTHONPATH=src $(VENV)/bin/pytest --cov=src --cov-report=term-missing --cov-report=xml:coverage.xml src
-
-test-datastore:
-	$(info Testing datastore)
-	go test -v ./cmd/datastore
 
 sync_py_deps: $(VENV)
 	$(PIPSYNC) requirements.txt
@@ -90,7 +87,7 @@ release-noctool:
 
 
 DOCKER_TAG_APIGW 				:= docker.sunet.se/eduseal/apigw:$(VERSION)
-DOCKER_TAG_GOBUILD 				:= docker.sunet.se/eduseal/gobuild:$(VERSION)
+DOCKER_TAG_GOBUILD 				:= docker.sunet.se/eduseal/gobuild:latest
 DOCKER_TAG_SEALER_SOFTHSM		:= docker.sunet.se/eduseal/sealer_softhsm:$(VERSION)
 DOCKER_TAG_SEALER_LUNAHSM		:= docker.sunet.se/eduseal/sealer_lunahsm:$(VERSION)
 DOCKER_TAG_VALIDATOR			:= docker.sunet.se/eduseal/validator:$(VERSION)
@@ -162,10 +159,6 @@ docker-push-queue:
 docker-push-gobuild:
 	$(info Pushing docker images)
 	docker push $(DOCKER_TAG_GOBUILD)
-
-docker-archive:
-	docker save --output docker_archives/eduseal_$(VERSION).tar $(DOCKER_TAG_VERIFIER) $(DOCKER_TAG_DATASTORE) $(DOCKER_TAG_REGISTRY)
-
 
 clean_valkey:
 	$(info Cleaning valkey volume)
