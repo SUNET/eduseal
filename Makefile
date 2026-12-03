@@ -2,7 +2,8 @@
 
 PYTHON_DIRS			= src
 COMPOSE_FILES		= docker-compose.yaml
-CENTRAL_SKIP		= test
+CENTRAL_SKIP		= test test-coverage
+PYTHON_TOOLS		= ruff bandit pip-audit
 
 NAME 					:= eduseal
 LDFLAGS                 := -ldflags "-w -s --extldflags '-static'"
@@ -15,6 +16,9 @@ test: test-verifier test-datastore
 test-verifier: $(VENV)
 	$(info Testing verifier)
 	PYTHONPATH=src $(VENV)/bin/pytest -v src
+
+test-coverage: $(VENV)
+	PYTHONPATH=src $(VENV)/bin/pytest --cov=src --cov-report=term-missing --cov-report=xml:coverage.xml src
 
 test-datastore:
 	$(info Testing datastore)
