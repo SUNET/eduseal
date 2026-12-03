@@ -1,4 +1,4 @@
-.PHONY : docker-build docker-push docker-tag docker-pull release-noctool
+.PHONY : docker-build docker-push docker-tag docker-pull release-noctool check_current_branch
 
 PYTHON_DIRS			= src
 COMPOSE_FILES		= docker-compose.yaml
@@ -43,20 +43,33 @@ ifndef VERSION
 VERSION := dev
 endif
 
+CURRENT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
 GIT_COMMIT := $(shell git rev-parse --short HEAD)
 BUILD_DATE := $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 NOCTOOL_VERSION := $(shell git describe --tags --match 'noctool-v*' --always 2>/dev/null || echo "noctool-vdev")
 NOCTOOL_LDFLAGS := -ldflags "-w -s --extldflags '-static' -X main.Version=$(NOCTOOL_VERSION) -X main.GitCommit=$(GIT_COMMIT) -X main.BuildDate=$(BUILD_DATE)"
 
-build-noctool:
+build-noctool: ## Build the noctool binary
 	$(info Building noctool)
 	go build $(NOCTOOL_LDFLAGS) -o bin/noctool ./tools/noctool
 
-release-noctool:
+check_current_branch: ## Verify current branch is main
+	$(info Current branch: $(CURRENT_BRANCH))
+ifeq ($(CURRENT_BRANCH),main)
+	$(info On main branch)
+else
+ifneq ($(FORCE),true)
+	$(error Not on main branch — use FORCE=true to override)
+else
+	$(warning Not on main branch — continuing because FORCE=true)
+endif
+endif
+
+release-noctool: check_current_branch ## Tag and push a noctool release (BUMP=major|minor|patch)
 	@echo "$(BUMP)" | grep -qE '^(major|minor|patch)$$' || \
 		{ echo "Error: BUMP must be major, minor, or patch (got: $(BUMP))"; exit 1; }
-	@if [ "$(FORCE)" != "1" ] && ! git diff --quiet HEAD 2>/dev/null; then \
-		echo "Error: working tree is dirty — commit or stash changes first (use FORCE=1 to override)"; exit 1; \
+	@if [ "$(FORCE)" != "true" ] && ! git diff --quiet HEAD 2>/dev/null; then \
+		echo "Error: working tree is dirty — commit or stash changes first (use FORCE=true to override)"; exit 1; \
 	fi
 	@LATEST=$$(git tag -l "noctool-v*" --sort=-v:refname | grep -E '^noctool-v[0-9]+\.[0-9]+\.[0-9]+$$' | head -n1); \
 	if [ -z "$$LATEST" ]; then \
