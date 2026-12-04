@@ -2,20 +2,20 @@
 
 ## docker release version
 
-`testing` tracks the latest release tag and is built from branch `main`.
-`prod` is promoted from a specific version — no rebuild, just a re-tag.
+`make docker-release` builds and pushes `vX.Y.Z` and moves `:dev` to it.
+`:latest` is promoted from a specific version with `make release-prod` — no rebuild, just a re-tag.
 
 See [docs/RELEASE.md](docs/RELEASE.md) for the full release process.
 
 ### Quick reference
 
 ```bash
-# Create a new release (patch bump by default)
-make release
+# Create a new release and push images (patch bump by default)
+make docker-release
 
 # Bump minor or major
-make release BUMP=minor
-make release BUMP=major
+make docker-release BUMP=minor
+make docker-release BUMP=major
 
 # Promote to production
 make release-prod              # promotes the latest version

@@ -18,3 +18,4 @@ asyncio
 nats-py
 PyYAML
 pytest
+pytest-cov

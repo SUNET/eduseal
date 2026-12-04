@@ -1,62 +1,33 @@
-.PHONY : docker-build docker-push docker-tag-latest docker-push-latest docker-pull-release docker-tag-prod docker-push-prod docker-tag-prod-version docker-push-prod-version local-publish release release-local release-prod release-noctool release-noctool-dirty PIPCOMPILE update update_go_deps update_py_deps
+.PHONY : docker-build docker-push docker-tag docker-pull release-noctool check_current_branch
+
+PYTHON_DIRS			= src
+COMPOSE_FILES		= docker-compose.yaml
+CENTRAL_SKIP		= test test-coverage
+PYTHON_TOOLS		= ruff bandit pip-audit
+GOSEC_EXCLUDE_DIRS	= internal/gen
 
 NAME 					:= eduseal
 LDFLAGS                 := -ldflags "-w -s --extldflags '-static'"
 VENV					:= .venv
 PYTHON					:= $(VENV)/bin/python
-PIPCOMPILE				:= $(VENV)/bin/pip-compile -v --upgrade --generate-hashes --allow-unsafe --index-url https://pypi.sunet.se/simple
 PIPSYNC					:= $(VENV)/bin/pip-sync --index-url https://pypi.sunet.se/simple --python-executable $(PYTHON)
 
-test: test-verifier test-datastore
+test: test-verifier go-test
 
 test-verifier: $(VENV)
 	$(info Testing verifier)
 	PYTHONPATH=src $(VENV)/bin/pytest -v src
 
-test-datastore:
-	$(info Testing datastore)
-	go test -v ./cmd/datastore
-
-gosec:
-	$(info Run gosec)
-	gosec -color -nosec -tests ./...
-
-staticcheck:
-	$(info Run staticcheck)
-	staticcheck ./...
-
-vulncheck:
-	$(info Run vulncheck)
-	govulncheck -show verbose ./...
-
-start:
-	$(info Run!)
-	docker compose -f docker-compose.yaml up -d --remove-orphans
-
-stop:
-	$(info stopping eduSeal)
-	docker compose -f docker-compose.yaml rm -s -f
-
-update: update_go_deps update_py_deps
-
-update_go_deps:
-	$(info Updating Go dependencies)
-	go get -u ./...
-	go mod tidy
-	go mod vendor
+test-coverage: $(VENV)
+	PYTHONPATH=src $(VENV)/bin/pytest --cov=src --cov-report=term-missing --cov-report=xml:coverage.xml src
 
 sync_py_deps: $(VENV)
 	$(PIPSYNC) requirements.txt
-
-update_py_deps: $(VENV)
-	$(PIPCOMPILE) requirements.in
 
 $(VENV):
 	$(info Creating Python virtual environment in $(VENV))
 	python3 -m venv $(VENV)
 	$(VENV)/bin/pip install --upgrade pip pip-tools
-
-restart: stop start
 
 clean_nats_volumes:
 	$(info deleting nats volumes)
@@ -68,27 +39,37 @@ create_nats_volumes:
 	docker volume create nats2
 	docker volume create nats3
 
-get_release-tag:
-	@date +'%Y%m%d%H%M%S%9N'
-
 ifndef VERSION
-VERSION := latest
+VERSION := dev
 endif
 
+CURRENT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
 GIT_COMMIT := $(shell git rev-parse --short HEAD)
 BUILD_DATE := $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 NOCTOOL_VERSION := $(shell git describe --tags --match 'noctool-v*' --always 2>/dev/null || echo "noctool-vdev")
 NOCTOOL_LDFLAGS := -ldflags "-w -s --extldflags '-static' -X main.Version=$(NOCTOOL_VERSION) -X main.GitCommit=$(GIT_COMMIT) -X main.BuildDate=$(BUILD_DATE)"
 
-build-noctool:
+build-noctool: ## Build the noctool binary
 	$(info Building noctool)
 	go build $(NOCTOOL_LDFLAGS) -o bin/noctool ./tools/noctool
 
-release-noctool:
+check_current_branch: ## Verify current branch is main
+	$(info Current branch: $(CURRENT_BRANCH))
+ifeq ($(CURRENT_BRANCH),main)
+	$(info On main branch)
+else
+ifneq ($(FORCE),true)
+	$(error Not on main branch — use FORCE=true to override)
+else
+	$(warning Not on main branch — continuing because FORCE=true)
+endif
+endif
+
+release-noctool: check_current_branch ## Tag and push a noctool release (BUMP=major|minor|patch)
 	@echo "$(BUMP)" | grep -qE '^(major|minor|patch)$$' || \
 		{ echo "Error: BUMP must be major, minor, or patch (got: $(BUMP))"; exit 1; }
-	@if [ "$(FORCE)" != "1" ] && ! git diff --quiet HEAD 2>/dev/null; then \
-		echo "Error: working tree is dirty — commit or stash changes first (use FORCE=1 to override)"; exit 1; \
+	@if [ "$(FORCE)" != "true" ] && ! git diff --quiet HEAD 2>/dev/null; then \
+		echo "Error: working tree is dirty — commit or stash changes first (use FORCE=true to override)"; exit 1; \
 	fi
 	@LATEST=$$(git tag -l "noctool-v*" --sort=-v:refname | grep -E '^noctool-v[0-9]+\.[0-9]+\.[0-9]+$$' | head -n1); \
 	if [ -z "$$LATEST" ]; then \
@@ -119,7 +100,7 @@ release-noctool:
 
 
 DOCKER_TAG_APIGW 				:= docker.sunet.se/eduseal/apigw:$(VERSION)
-DOCKER_TAG_GOBUILD 				:= docker.sunet.se/eduseal/gobuild:$(VERSION)
+DOCKER_TAG_GOBUILD 				:= docker.sunet.se/eduseal/gobuild:latest
 DOCKER_TAG_SEALER_SOFTHSM		:= docker.sunet.se/eduseal/sealer_softhsm:$(VERSION)
 DOCKER_TAG_SEALER_LUNAHSM		:= docker.sunet.se/eduseal/sealer_lunahsm:$(VERSION)
 DOCKER_TAG_VALIDATOR			:= docker.sunet.se/eduseal/validator:$(VERSION)
@@ -160,56 +141,13 @@ docker-build-gobuild:
 docker-push: docker-push-apigw docker-push-sealer-lunahsm docker-push-sealer-softhsm docker-push-validator docker-push-queue
 	$(info Pushing docker images)
 
-docker-tag-latest:
-	$(info Tagging release images as :latest)
-	docker tag $(DOCKER_TAG_APIGW) $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_APIGW))
-	docker tag $(DOCKER_TAG_SEALER_LUNAHSM) $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_SEALER_LUNAHSM))
-	docker tag $(DOCKER_TAG_SEALER_SOFTHSM) $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_SEALER_SOFTHSM))
-	docker tag $(DOCKER_TAG_VALIDATOR) $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_VALIDATOR))
-	docker tag $(DOCKER_TAG_QUEUE) $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_QUEUE))
+DOCKER_IMAGES := apigw sealer_lunahsm sealer_softhsm validator queue
 
-docker-push-latest:
-	$(info Pushing :latest image tags)
-	docker push $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_APIGW))
-	docker push $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_SEALER_LUNAHSM))
-	docker push $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_SEALER_SOFTHSM))
-	docker push $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_VALIDATOR))
-	docker push $(patsubst %:$(VERSION),%:latest,$(DOCKER_TAG_QUEUE))
+docker-tag:
+	set -e; $(foreach i,$(DOCKER_IMAGES),docker tag docker.sunet.se/eduseal/$(i):$(VERSION) docker.sunet.se/eduseal/$(i):$(NEWTAG);)
 
-docker-pull-release:
-	$(info Pulling release-tagged images)
-	docker pull $(DOCKER_TAG_APIGW)
-	docker pull $(DOCKER_TAG_SEALER_LUNAHSM)
-	docker pull $(DOCKER_TAG_VALIDATOR)
-	docker pull $(DOCKER_TAG_QUEUE)
-
-docker-tag-prod:
-	$(info Tagging release images as :prod)
-	docker tag $(DOCKER_TAG_APIGW) $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_APIGW))
-	docker tag $(DOCKER_TAG_SEALER_LUNAHSM) $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_SEALER_LUNAHSM))
-	docker tag $(DOCKER_TAG_VALIDATOR) $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_VALIDATOR))
-	docker tag $(DOCKER_TAG_QUEUE) $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_QUEUE))
-
-docker-push-prod:
-	$(info Pushing :prod image tags)
-	docker push $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_APIGW))
-	docker push $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_SEALER_LUNAHSM))
-	docker push $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_VALIDATOR))
-	docker push $(patsubst %:$(VERSION),%:prod,$(DOCKER_TAG_QUEUE))
-
-docker-tag-prod-version:
-	$(info Tagging release images as :prod-$(VERSION))
-	docker tag $(DOCKER_TAG_APIGW) $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_APIGW))
-	docker tag $(DOCKER_TAG_SEALER_LUNAHSM) $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_SEALER_LUNAHSM))
-	docker tag $(DOCKER_TAG_VALIDATOR) $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_VALIDATOR))
-	docker tag $(DOCKER_TAG_QUEUE) $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_QUEUE))
-
-docker-push-prod-version:
-	$(info Pushing :prod-$(VERSION) image tags)
-	docker push $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_APIGW))
-	docker push $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_SEALER_LUNAHSM))
-	docker push $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_VALIDATOR))
-	docker push $(patsubst %:$(VERSION),%:prod-$(VERSION),$(DOCKER_TAG_QUEUE))
+docker-pull:
+	set -e; $(foreach i,$(DOCKER_IMAGES),docker pull docker.sunet.se/eduseal/$(i):$(VERSION);)
 
 docker-push-apigw:
 	$(info Pushing docker images)
@@ -234,125 +172,6 @@ docker-push-queue:
 docker-push-gobuild:
 	$(info Pushing docker images)
 	docker push $(DOCKER_TAG_GOBUILD)
-
-#### Release targets
-# Creates a single vX.Y.Z tag for ALL services (apigw, sealer, validator, queue).
-# Usage:
-#   make release               # defaults to patch bump
-#   make release BUMP=patch    # v1.0.0 -> v1.0.1
-#   make release BUMP=minor    # v1.0.0 -> v1.1.0
-#   make release BUMP=major    # v1.0.0 -> v2.0.0
-
-BUMP ?= patch
-
-release:
-	@set -e; \
-	echo "$(BUMP)" | grep -qE '^(major|minor|patch)$$' || \
-		{ echo "Error: BUMP must be major, minor, or patch (got: $(BUMP))"; exit 1; }
-	@if [ "$(FORCE)" != "1" ] && ! git diff --quiet HEAD 2>/dev/null; then \
-		echo "Error: working tree is dirty — commit or stash changes first (use FORCE=1 to override)"; exit 1; \
-	fi
-	@LATEST=$$(git tag -l "v*" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | head -n1); \
-	if [ -z "$$LATEST" ]; then \
-		echo "No existing version tags found, starting at v0.0.0"; \
-		LATEST="v0.0.0"; \
-	fi; \
-	CURRENT=$$(echo "$$LATEST" | sed 's/^v//'); \
-	MAJOR=$$(echo "$$CURRENT" | cut -d. -f1); \
-	MINOR=$$(echo "$$CURRENT" | cut -d. -f2); \
-	PATCH=$$(echo "$$CURRENT" | cut -d. -f3); \
-	case "$(BUMP)" in \
-		major) MAJOR=$$((MAJOR + 1)); MINOR=0; PATCH=0 ;; \
-		minor) MINOR=$$((MINOR + 1)); PATCH=0 ;; \
-		patch) PATCH=$$((PATCH + 1)) ;; \
-	esac; \
-	NEW_TAG="v$$MAJOR.$$MINOR.$$PATCH"; \
-	echo ""; \
-	echo "$$LATEST -> $$NEW_TAG"; \
-	echo ""; \
-	if git rev-parse "$$NEW_TAG" >/dev/null 2>&1; then \
-		echo "Error: tag $$NEW_TAG already exists"; exit 1; \
-	fi; \
-	git tag -a "$$NEW_TAG" -m "Release $$NEW_TAG (apigw, sealer, validator, queue)"; \
-	git push origin "$$NEW_TAG"; \
-	git ls-remote --exit-code --tags origin "refs/tags/$$NEW_TAG" >/dev/null; \
-	$(MAKE) local-publish VERSION=$$NEW_TAG; \
-	echo ""; \
-	echo "==> $$NEW_TAG pushed and published locally."; \
-	echo ""
-
-#### Local release publish
-# Builds and pushes apigw, sealer_lunahsm, validator, queue images from a specific tag.
-# Also updates :latest tags to point at that release.
-# Usage:
-#   make release-local TAG=v1.2.3
-
-local-publish:
-	@if [ "$(VERSION)" = "latest" ] || [ -z "$(VERSION)" ]; then \
-		echo "Error: VERSION is required (example: make local-publish VERSION=v1.2.3)"; exit 1; \
-	fi
-	@echo ""; \
-	echo "Publishing images from local environment with VERSION=$(VERSION)"; \
-	echo ""; \
-	$(MAKE) docker-build VERSION=$(VERSION) && \
-	$(MAKE) docker-push VERSION=$(VERSION) && \
-	$(MAKE) docker-tag-latest VERSION=$(VERSION) && \
-	$(MAKE) docker-push-latest VERSION=$(VERSION); \
-	echo ""; \
-	echo "==> Local publish complete for VERSION=$(VERSION)"; \
-	echo ""
-
-release-local:
-	@if [ -z "$(TAG)" ]; then \
-		echo "Error: TAG is required (example: make release-local TAG=v1.2.3)"; exit 1; \
-	fi
-	@TAG_CLEAN=$$(echo "$(TAG)" | sed 's#^refs/tags/##'); \
-	echo "$$TAG_CLEAN" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$$' || \
-		{ echo "Error: TAG must match vX.Y.Z (got: $$TAG_CLEAN)"; exit 1; }; \
-	$(MAKE) local-publish VERSION=$$TAG_CLEAN
-
-#### Prod promotion
-# Promotes a version to prod by locally pulling :vX.Y.Z images
-# and re-tagging/pushing as :prod. No rebuild.
-# Usage:
-#   make release-prod              # promotes latest vX.Y.Z tag to prod
-#   make release-prod TAG=v1.2.3   # promotes v1.2.3 to prod
-
-release-prod:
-	@set -e; \
-	if [ -n "$(TAG)" ]; then \
-		SRC_TAG=$$(echo "$(TAG)" | sed 's#^refs/tags/##'); \
-	else \
-		SRC_TAG=$$(git tag -l "v*" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | head -n1); \
-		if [ -z "$$SRC_TAG" ]; then \
-			echo "Error: no version tags found. Run 'make release' first."; exit 1; \
-		fi; \
-	fi; \
-	echo "$$SRC_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$$' || \
-		{ echo "Error: TAG must match vX.Y.Z (got: $$SRC_TAG)"; exit 1; }; \
-	if docker manifest inspect "docker.sunet.se/eduseal/apigw:prod-$$SRC_TAG" >/dev/null 2>&1; then \
-		echo "Error: prod-$$SRC_TAG already exists in registry. Refusing to re-push."; exit 1; \
-	fi; \
-	echo ""; \
-	echo "Promoting $$SRC_TAG -> prod"; \
-	echo ""; \
-	$(MAKE) docker-pull-release VERSION=$$SRC_TAG && \
-	$(MAKE) docker-tag-prod VERSION=$$SRC_TAG && \
-	$(MAKE) docker-tag-prod-version VERSION=$$SRC_TAG && \
-	$(MAKE) docker-push-prod VERSION=$$SRC_TAG && \
-	$(MAKE) docker-push-prod-version VERSION=$$SRC_TAG; \
-	echo ""; \
-	echo "==> Local prod re-tag/push complete for $$SRC_TAG (:prod and :prod-$$SRC_TAG)."; \
-	echo ""
-
-docker-pull:
-	$(info Pulling docker images)
-	docker pull $(DOCKER_TAG_APIGW)
-	docker pull $(DOCKER_TAG_GOBUILD)
-
-docker-archive:
-	docker save --output docker_archives/eduseal_$(VERSION).tar $(DOCKER_TAG_VERIFIER) $(DOCKER_TAG_DATASTORE) $(DOCKER_TAG_REGISTRY)
-
 
 clean_valkey:
 	$(info Cleaning valkey volume)
@@ -419,24 +238,25 @@ clean-apt-cache:
 diagram:
 	plantuml docs/diagrams/*.puml
 
-vscode:
+vscode: central-sync-install
 	$(info Install APT packages)
 	sudo apt-get update && sudo apt-get install -y \
 		protobuf-compiler \
 		netcat-openbsd \
 		python3-pip \
 		python3.13-venv \
+		pipx \
 		plantuml
+	$(MAKE) tools-install
 	$(info Install go packages)
 	go install github.com/swaggo/swag/cmd/swag@latest && \
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest && \
+	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest && \
 	go install golang.org/x/tools/cmd/deadcode@latest && \
-	go install github.com/securego/gosec/v2/cmd/gosec@latest && \
-	go install honnef.co/go/tools/cmd/staticcheck@latest
-	go install golang.org/x/vuln/cmd/govulncheck@latest
 	go install github.com/nats-io/nats-top@latest
 
 	$(info Create python environment)
 	python3 -m venv .venv
-	. .venv/bin/activate && pip install -r requirements.txt && pip
+	. .venv/bin/activate && pip install -r requirements.txt
+
+-include .central/common.mk

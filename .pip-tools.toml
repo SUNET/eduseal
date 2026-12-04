@@ -1,0 +1,4 @@
+[tool.pip-tools]
+generate-hashes = true
+allow-unsafe = true
+index-url = "https://pypi.sunet.se/simple"
