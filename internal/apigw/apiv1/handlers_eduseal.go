@@ -9,9 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/codes"
-
-	"eduseal/internal/gen/sealer/v1_sealer"
-	"eduseal/internal/gen/validator/v1_validator"
 )
 
 // PDFSignRequest is the request for sign pdf
@@ -21,7 +18,7 @@ type PDFSignRequest struct {
 
 // PDFSignReply is the reply for sign pdf
 type PDFSignReply struct {
-	Data *v1_sealer.SealReply `json:"data"`
+	Data *model.SealReply `json:"data"`
 }
 
 // PDFSign is the request to sign pdf
@@ -55,14 +52,14 @@ func (c *Client) PDFSign(ctx context.Context, req *PDFSignRequest) (*PDFSignRepl
 	transactionID := uuid.NewString()
 
 	reply := &PDFSignReply{
-		Data: &v1_sealer.SealReply{
-			TransactionId: transactionID,
+		Data: &model.SealReply{
+			TransactionID: transactionID,
 		},
 	}
 
-	request := &v1_sealer.SealRequest{
+	request := &model.SealRequest{
 		Data:          req.PDF,
-		TransactionId: transactionID,
+		TransactionID: transactionID,
 	}
 
 	requestJSON, err := json.Marshal(request)
@@ -76,7 +73,7 @@ func (c *Client) PDFSign(ctx context.Context, req *PDFSignRequest) (*PDFSignRepl
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	if err := c.stream.Seal.Publish(ctx, requestJSON, transactionID); err != nil {
+	if err := c.queue.Seal.Publish(ctx, requestJSON, transactionID); err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		c.log.Error(err, "failed to publish to stream")
 		return nil, err
@@ -141,9 +138,26 @@ type PDFValidateRequest struct {
 	PDF string `json:"pdf"`
 }
 
+// ValidateReply is the validation result of a sealed pdf
+type ValidateReply struct {
+	ValidationBackend string `json:"validation_backend,omitempty"`
+	// IntactSignature is true iff the signature is intact and covers the entire file.
+	IntactSignature bool `json:"intact_signature,omitempty"`
+	// ValidSignature is true iff the signer chain is trusted, DocMDP is satisfied and nothing was modified after sealing.
+	ValidSignature bool   `json:"valid_signature,omitempty"`
+	TransactionID  string `json:"transaction_id,omitempty"`
+	Error          string `json:"error,omitempty"`
+	// Coverage is one of UNCLEAR, CONTIGUOUS_BLOCK_FROM_START, ENTIRE_REVISION, ENTIRE_FILE.
+	Coverage string `json:"coverage,omitempty"`
+	// ModificationLevel is one of NONE, LTA_UPDATES, FORM_FILLING, ANNOTATIONS, OTHER.
+	ModificationLevel string `json:"modification_level,omitempty"`
+	// DocMDPOK is false when disallowed modifications were made after the document was sealed.
+	DocMDPOK bool `json:"docmdp_ok,omitempty"`
+}
+
 // PDFValidateReply is the reply for verify pdf
 type PDFValidateReply struct {
-	Data *v1_validator.ValidateReply `json:"data"`
+	Data *ValidateReply `json:"data"`
 }
 
 // PDFValidate is the handler for verify pdf
@@ -169,15 +183,28 @@ func (c *Client) PDFValidate(ctx context.Context, req *PDFValidateRequest) (*PDF
 		return nil, err
 	}
 
-	validation, err := c.grpcClient.Validator.Validate(ctx, uuid.NewString(), req.PDF)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	result, err := c.verifier.Verify(ctx, req.PDF)
 	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
 
-	c.log.Debug("PDFValidate", "validation", validation)
+	c.log.Debug("PDFValidate", "validation", result)
 
 	reply := &PDFValidateReply{
-		Data: validation,
+		Data: &ValidateReply{
+			ValidationBackend: result.Backend,
+			IntactSignature:   result.IntactSignature,
+			ValidSignature:    result.ValidSignature,
+			TransactionID:     result.TransactionID,
+			Error:             result.Error,
+			Coverage:          result.Coverage,
+			ModificationLevel: result.ModificationLevel,
+			DocMDPOK:          result.DocMDPOK,
+		},
 	}
 
 	counter.Add(ctx, 1)

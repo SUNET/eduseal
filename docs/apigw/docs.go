@@ -150,7 +150,7 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "data": {
-                    "$ref": "#/definitions/v1_sealer.SealReply"
+                    "$ref": "#/definitions/model.SealReply"
                 }
             }
         },
@@ -169,7 +169,7 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "data": {
-                    "$ref": "#/definitions/v1_validator.ValidateReply"
+                    "$ref": "#/definitions/apiv1.ValidateReply"
                 }
             }
         },
@@ -177,6 +177,40 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "pdf": {
+                    "type": "string"
+                }
+            }
+        },
+        "apiv1.ValidateReply": {
+            "type": "object",
+            "properties": {
+                "coverage": {
+                    "description": "Coverage is one of UNCLEAR, CONTIGUOUS_BLOCK_FROM_START, ENTIRE_REVISION, ENTIRE_FILE.",
+                    "type": "string"
+                },
+                "docmdp_ok": {
+                    "description": "DocMDPOK is false when disallowed modifications were made after the document was sealed.",
+                    "type": "boolean"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "intact_signature": {
+                    "description": "IntactSignature is true iff the signature is intact and covers the entire file.",
+                    "type": "boolean"
+                },
+                "modification_level": {
+                    "description": "ModificationLevel is one of NONE, LTA_UPDATES, FORM_FILLING, ANNOTATIONS, OTHER.",
+                    "type": "string"
+                },
+                "transaction_id": {
+                    "type": "string"
+                },
+                "valid_signature": {
+                    "description": "ValidSignature is true iff the signer chain is trusted, DocMDP is satisfied and nothing was modified after sealing.",
+                    "type": "boolean"
+                },
+                "validation_backend": {
                     "type": "string"
                 }
             }
@@ -221,7 +255,7 @@ const docTemplate = `{
                 }
             }
         },
-        "v1_sealer.SealReply": {
+        "model.SealReply": {
             "type": "object",
             "properties": {
                 "data": {
@@ -234,40 +268,6 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "transaction_id": {
-                    "type": "string"
-                }
-            }
-        },
-        "v1_validator.ValidateReply": {
-            "type": "object",
-            "properties": {
-                "coverage": {
-                    "description": "coverage indicates how much of the file is covered by the signed byte\nrange. Values match pyHanko's SignatureCoverageLevel names\n(UNCLEAR, CONTIGUOUS_BLOCK_FROM_START, ENTIRE_REVISION, ENTIRE_FILE).",
-                    "type": "string"
-                },
-                "docmdp_ok": {
-                    "description": "docmdp_ok reports whether the certification-policy (DocMDP) check\nsucceeded. False indicates disallowed modifications were made after\nthe document was sealed.",
-                    "type": "boolean"
-                },
-                "error": {
-                    "type": "string"
-                },
-                "intact_signature": {
-                    "description": "intact_signature is true iff the cryptographic signature is intact AND\nthe signature covers the entire file (no post-signature bytes appended).",
-                    "type": "boolean"
-                },
-                "modification_level": {
-                    "description": "modification_level reports the severity of modifications made after\nsigning. Values match pyHanko's ModificationLevel names\n(NONE, LTA_UPDATES, FORM_FILLING, ANNOTATIONS, OTHER).",
-                    "type": "string"
-                },
-                "transaction_id": {
-                    "type": "string"
-                },
-                "valid_signature": {
-                    "description": "valid_signature is true iff the signature passes pyHanko's overall\ntrust judgment (bottom_line): signer chain trusted, DocMDP policy\nsatisfied and no disallowed modifications were made after signing.",
-                    "type": "boolean"
-                },
-                "validation_backend": {
                     "type": "string"
                 }
             }

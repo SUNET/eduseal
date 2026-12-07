@@ -1,0 +1,310 @@
+// Package verifier validates sealed PDF documents in process.
+package verifier
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"eduseal/pkg/helpers"
+	"eduseal/pkg/logger"
+
+	"github.com/digitorus/pdf"
+	"github.com/digitorus/pdfsign/verify"
+)
+
+// Coverage values, named as pyHanko names them.
+const (
+	CoverageUnclear                   = "UNCLEAR"
+	CoverageContiguousBlockFromStart  = "CONTIGUOUS_BLOCK_FROM_START"
+	CoverageEntireRevision            = "ENTIRE_REVISION"
+	CoverageEntireFile                = "ENTIRE_FILE"
+	ModificationNone                  = "NONE"
+	ModificationOther                 = "OTHER"
+	defaultMaxConcurrentVerifications = 8
+	verifyHTTPTimeout                 = 10 * time.Second
+
+	// noTransactionIDMessage is part of the validate API reply, so callers can match on it.
+	noTransactionIDMessage = "No transaction_id found in sealed PDF"
+)
+
+// Result is the outcome of one verification. Document problems are reported in Error, not as a Go error.
+type Result struct {
+	IntactSignature   bool
+	ValidSignature    bool
+	TransactionID     string
+	Coverage          string
+	ModificationLevel string
+	DocMDPOK          bool
+	Error             string
+	Backend           string
+}
+
+// Client validates sealed PDFs against a directory of trust roots.
+type Client struct {
+	backend string
+	log     *logger.Log
+	roots   *roots
+	slots   chan struct{}
+}
+
+// New loads the trust roots from certsPath. It fails when no certificate can be loaded.
+// maxConcurrent caps simultaneous verifications; zero uses a default.
+func New(certsPath, backend string, maxConcurrent int, log *logger.Log) (*Client, error) {
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrentVerifications
+	}
+
+	log = log.New("verifier")
+
+	r, err := newRoots(certsPath, log.New("roots"))
+	if err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		backend: backend,
+		log:     log,
+		roots:   r,
+		slots:   make(chan struct{}, maxConcurrent),
+	}, nil
+}
+
+// Verify validates a base64 encoded PDF. It returns an error only when ctx ends first.
+func (v *Client) Verify(ctx context.Context, data string) (Result, error) {
+	select {
+	case v.slots <- struct{}{}:
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
+
+	done := make(chan Result, 1)
+
+	go func() {
+		defer func() { <-v.slots }()
+
+		done <- v.verify(data)
+	}()
+
+	select {
+	case result := <-done:
+		return result, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
+}
+
+func (v *Client) fail(format string, args ...any) Result {
+	msg := fmt.Sprintf(format, args...)
+	v.log.Info("Validation failed", "error", msg)
+
+	return Result{Backend: v.backend, Error: msg}
+}
+
+func (v *Client) verify(data string) (result Result) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = v.fail("Validation error %v", r)
+		}
+	}()
+
+	raw, err := decodeLenient(data)
+	if err != nil {
+		return v.fail("Error decoding base64: %v", err)
+	}
+
+	size := int64(len(raw))
+
+	reader, err := pdf.NewReader(bytes.NewReader(raw), size)
+	if err != nil {
+		return v.fail("Error reading PDF: %v", err)
+	}
+
+	first, ok := firstSignature(reader.Trailer().Key("Root"))
+	if !ok {
+		return v.fail("No signature found")
+	}
+
+	// The EKU policy is off (no RequiredEKUs or AllowedEKUs): pyHanko does not enforce it
+	// for the sealing certificate. Revocation is not checked, to avoid network calls.
+	options := &verify.VerifyOptions{
+		RequireDigitalSignatureKU:     true,
+		ValidateTimestampCertificates: true,
+		HTTPTimeout:                   verifyHTTPTimeout,
+		TrustedRoots:                  v.roots.get(),
+		SkipRevocationCheck:           true,
+	}
+
+	signers, _ := verify.VerifySignatures(reader, bytes.NewReader(raw), size, options)
+	if len(signers) == 0 {
+		return v.fail("Validation error no signature could be processed")
+	}
+
+	signer := signers[0]
+
+	transactionID, err := transactionIDFromKeywords(reader, raw)
+	if err != nil {
+		return v.fail(noTransactionIDMessage)
+	}
+
+	coverage := coverageOf(first, raw)
+
+	// Anything appended after the signed range means the file is not what was sealed.
+	intact := signer.ValidSignature && coverage == CoverageEntireFile
+
+	validationErrors := blockingErrors(signer.ValidationErrors)
+
+	// Phase (a) of the plan: any update after the signature is reported as OTHER.
+	modification := ModificationNone
+	if coverage != CoverageEntireFile {
+		modification = ModificationOther
+	}
+
+	docMDPOK := modification == ModificationNone
+
+	for _, validationErr := range validationErrors {
+		if strings.HasPrefix(validationErr, "DocMDP validation failed") {
+			docMDPOK = false
+		}
+	}
+
+	valid := intact && signer.TrustedIssuer && docMDPOK && len(validationErrors) == 0
+
+	if !valid {
+		v.log.Info("Signature verdict failed",
+			"transaction_id", transactionID,
+			"intact", intact,
+			"trusted_issuer", signer.TrustedIssuer,
+			"coverage", coverage,
+			"docmdp_ok", docMDPOK,
+			"errors", validationErrors,
+		)
+	}
+
+	return Result{
+		IntactSignature:   intact,
+		ValidSignature:    valid,
+		TransactionID:     transactionID,
+		Coverage:          coverage,
+		ModificationLevel: modification,
+		DocMDPOK:          docMDPOK,
+		Backend:           v.backend,
+	}
+}
+
+// blockingErrors drops key usage policy errors, which pyHanko does not enforce for the sealing certificate.
+func blockingErrors(errs []error) []string {
+	var out []string
+
+	for _, err := range errs {
+		msg := err.Error()
+
+		if strings.Contains(strings.ToLower(msg), "key usage") {
+			continue
+		}
+
+		out = append(out, msg)
+	}
+
+	return out
+}
+
+// decodeLenient mirrors Python's b64decode(validate=False): characters outside the alphabet are dropped.
+func decodeLenient(data string) ([]byte, error) {
+	cleaned := make([]byte, 0, len(data))
+
+	for i := range len(data) {
+		c := data[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=' {
+			cleaned = append(cleaned, c)
+		}
+	}
+
+	return base64.StdEncoding.DecodeString(string(cleaned))
+}
+
+// firstSignature returns the first signed field of the AcroForm, in field tree order.
+func firstSignature(root pdf.Value) (pdf.Value, bool) {
+	return findSignature(root.Key("AcroForm").Key("Fields"), 0)
+}
+
+func findSignature(fields pdf.Value, depth int) (pdf.Value, bool) {
+	if depth > 16 || fields.Kind() != pdf.Array {
+		return pdf.Value{}, false
+	}
+
+	for i := range fields.Len() {
+		field := fields.Index(i)
+
+		if value := field.Key("V"); field.Key("FT").Name() == "Sig" && value.Kind() == pdf.Dict {
+			return value, true
+		}
+
+		if sig, ok := findSignature(field.Key("Kids"), depth+1); ok {
+			return sig, true
+		}
+	}
+
+	return pdf.Value{}, false
+}
+
+func coverageOf(signature pdf.Value, raw []byte) string {
+	byteRange := signature.Key("ByteRange")
+	if byteRange.Kind() != pdf.Array || byteRange.Len() != 4 {
+		return CoverageUnclear
+	}
+
+	start, firstLen := byteRange.Index(0).Int64(), byteRange.Index(1).Int64()
+	secondStart, secondLen := byteRange.Index(2).Int64(), byteRange.Index(3).Int64()
+	size := int64(len(raw))
+
+	if start != 0 || firstLen <= 0 || secondStart < firstLen || secondLen < 0 || secondStart+secondLen > size {
+		return CoverageUnclear
+	}
+
+	end := secondStart + secondLen
+
+	switch {
+	case end == size:
+		return CoverageEntireFile
+	case bytes.HasSuffix(bytes.TrimRight(raw[:end], " \t\r\n"), []byte("%%EOF")):
+		return CoverageEntireRevision
+	default:
+		return CoverageContiguousBlockFromStart
+	}
+}
+
+// infoReference finds /Info in a trailer or xref stream dictionary. pdfsign omits /Info from the
+// xref stream it writes, so the keywords of such a file are reachable only through this reference.
+var infoReference = regexp.MustCompile(`/Info\s+(\d+)\s+(\d+)\s+R`)
+
+func transactionIDFromKeywords(reader *pdf.Reader, raw []byte) (string, error) {
+	info := reader.Trailer().Key("Info")
+
+	if info.IsNull() {
+		matches := infoReference.FindAllSubmatch(raw, -1)
+		if len(matches) > 0 {
+			last := matches[len(matches)-1]
+
+			var id uint32
+			if _, err := fmt.Sscan(string(last[1]), &id); err == nil {
+				if value, err := reader.GetObject(id); err == nil {
+					info = value
+				}
+			}
+		}
+	}
+
+	for keyword := range strings.SplitSeq(info.Key("Keywords").Text(), ",") {
+		name, value, found := strings.Cut(strings.TrimSpace(keyword), ":")
+		if found && name == "transaction_id" && value != "" {
+			return value, nil
+		}
+	}
+
+	return "", helpers.ErrNoTransactionID
+}

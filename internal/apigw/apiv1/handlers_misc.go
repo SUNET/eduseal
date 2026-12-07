@@ -2,24 +2,18 @@ package apiv1
 
 import (
 	"context"
-	"eduseal/internal/gen/status/v1_status"
 	"eduseal/pkg/model"
 )
 
 // Health return health for this service and dependencies
-func (c *Client) Health(ctx context.Context) (*v1_status.StatusReply, error) {
+func (c *Client) Health(ctx context.Context) (*model.StatusReply, error) {
 	ctx, span := c.tracer.Start(ctx, "apiv1:Health")
 	defer span.End()
 
-	natsStatus := c.stream.Status(ctx)
-	kvStatus := c.kv.Status(ctx)
-
 	probes := model.Probes{
-		natsStatus,
-		kvStatus,
+		c.queue.Status(ctx),
+		c.kv.Status(ctx),
 	}
 
-	status := probes.Check("apigw")
-
-	return status, nil
+	return probes.Check("apigw"), nil
 }

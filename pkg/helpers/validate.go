@@ -1,22 +1,18 @@
 package helpers
 
 import (
-	"context"
-	"eduseal/pkg/logger"
-	"eduseal/pkg/model"
-	"eduseal/pkg/trace"
 	"reflect"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
 )
 
-// NewValidator creates a new validator
-func NewValidator() (*validator.Validate, error) {
+// NewValidator creates a validator that reports field names as their json tag.
+func NewValidator() *validator.Validate {
 	validate := validator.New()
 
-	validate.RegisterTagNameFunc(func(fld reflect.StructField) string {
-		name := strings.SplitN(fld.Tag.Get("json"), ",", 2)[0]
+	validate.RegisterTagNameFunc(func(field reflect.StructField) string {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 
 		if name == "-" {
 			return ""
@@ -25,39 +21,12 @@ func NewValidator() (*validator.Validate, error) {
 		return name
 	})
 
-	return validate, nil
+	return validate
 }
 
-// Check checks for validation error
-func Check(ctx context.Context, cfg *model.Cfg, s any, log *logger.Log) error {
-	tp, err := trace.New(ctx, cfg, "eduseal_helpers", log)
-	if err != nil {
-		return err
-	}
-
-	_, span := tp.Start(ctx, "helpers:check")
-	defer span.End()
-
-	validate, err := NewValidator()
-	if err != nil {
-		return err
-	}
-
-	if err := validate.Struct(s); err != nil {
-		return NewErrorFromError(err)
-	}
-
-	return nil
-}
-
-// CheckSimple checks for validation error with a simpler signature
-func CheckSimple(s any) error {
-	validate, err := NewValidator()
-	if err != nil {
-		return err
-	}
-
-	if err := validate.Struct(s); err != nil {
+// Check validates a struct and returns the failure as an *Error.
+func Check(s any) error {
+	if err := NewValidator().Struct(s); err != nil {
 		return NewErrorFromError(err)
 	}
 

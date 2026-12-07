@@ -84,7 +84,7 @@ type Config struct {
 	ClientCert    string         `json:"client_cert,omitempty" yaml:"client_cert,omitempty"`
 	ClientCertKey string         `json:"client_cert_key,omitempty" yaml:"client_cert_key,omitempty"`
 	PDFSize       string         `json:"pdf_size,omitempty" yaml:"pdf_size,omitempty"`
-	Storm         StormMode      `json:"storm,omitempty" yaml:"storm,omitempty"`
+	Storm         StormMode      `json:"storm" yaml:"storm,omitempty"`
 }
 
 type fetchResponse struct {

@@ -9,34 +9,28 @@ import (
 	jaegerPropagator "go.opentelemetry.io/contrib/propagators/jaeger"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
-
+	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 	"go.opentelemetry.io/otel/trace"
-
-	//"go.opentelemetry.io/otel/api/trace/tracetest"
-	//"go.opentelemetry.io/otel/exporters/stdout"
-	//"go.opentelemetry.io/otel/sdk/export/trace/tracetest"
-	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 )
 
-// Tracer is a wrapper for opentelemetry tracer
-type Tracer struct {
+// Client is a wrapper for opentelemetry tracer
+type Client struct {
 	TP *sdktrace.TracerProvider
 	trace.Tracer
 	log *logger.Log
 }
 
 // New return a new tracer
-func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Log) (*Tracer, error) {
-	exp, err := newExporterGRPC(ctx, cfg)
+func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Log) (*Client, error) {
+	exp, err := newExporter(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	tracer := &Tracer{
+	tracer := &Client{
 		TP:  newTraceProvider(exp, serviceName),
 		log: log.New("trace"),
 	}
@@ -50,13 +44,13 @@ func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Lo
 }
 
 // NewForTesting return a new tracer for testing purpose without exporting the trace
-func NewForTesting(ctx context.Context, projectName string, log *logger.Log) (*Tracer, error) {
+func NewForTesting(ctx context.Context, projectName string, log *logger.Log) (*Client, error) {
 	exp, err := newStdOutExporter()
 	if err != nil {
 		return nil, err
 	}
 
-	tracer := &Tracer{
+	tracer := &Client{
 		TP:  newTraceProvider(exp, projectName),
 		log: log,
 	}
@@ -70,7 +64,7 @@ func NewForTesting(ctx context.Context, projectName string, log *logger.Log) (*T
 }
 
 // Shutdown shuts down the tracer
-func (t *Tracer) Shutdown(ctx context.Context) error {
+func (t *Client) Shutdown(ctx context.Context) error {
 	t.log.Info("Shutting down tracer")
 	return t.TP.Shutdown(ctx)
 }
@@ -82,14 +76,6 @@ func newStdOutExporter() (*stdouttrace.Exporter, error) {
 }
 
 func newExporter(ctx context.Context, cfg *model.Cfg) (sdktrace.SpanExporter, error) {
-	return otlptracehttp.New(ctx,
-		otlptracehttp.WithEndpoint(cfg.Common.Tracing.Addr),
-		otlptracehttp.WithInsecure(),
-		otlptracehttp.WithTimeout(time.Duration(cfg.Common.Tracing.Timeout)*time.Second),
-	)
-}
-
-func newExporterGRPC(ctx context.Context, cfg *model.Cfg) (sdktrace.SpanExporter, error) {
 	return otlptracegrpc.New(ctx,
 		otlptracegrpc.WithEndpoint(cfg.Common.Tracing.Addr),
 		otlptracegrpc.WithInsecure(),

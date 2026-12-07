@@ -7,11 +7,13 @@ common:
   tracing:
     addr: jaeger:4318
     type: jaeger
-  validator_nodes:
-    - validator_1:50051
-    - validator_2:50051
-  validator_service_name: validator.eduseal.docker
-  root_ca_path: /etc/ssl/certs/eduseal_root_CA.crt
+  queue:
+    username: eduseal
+    password: test-password
+    addr:
+      - nats1:4222
+      - nats2:4222
+      - nats3:4222
   kv:
     type: valkey
     nodes:
@@ -37,6 +39,8 @@ apigw:
       cert_file_path: /etc/ssl/certs/apigw.crt
       key_file_path: /etc/ssl/private/apigw.key
       root_ca_path: /etc/ssl/certs/eduseal_root_CA.crt
+  verifier:
+    validation_certificates_path: /validation_roots
 
   jwt_auth:
     enabled: false
@@ -44,12 +48,7 @@ apigw:
       "860223": eduseal-test
     jwk_url: "https://auth-test.sunet.se/.well-known/jwks.json"
 
-sealer_1:
-  grpc_server:
-    addr: "sealer_1:50051"
-    tls_enabled: true
-    private_key_path: "/etc/ssl/private/sealer_1.key"
-    certificate_chain_path: "/etc/ssl/private/sealer_1.pem"
+sealer:
   pkcs11:
     pin: "1234"
     module: /usr/lib/softhsm/libsofthsm2.so
@@ -62,40 +61,3 @@ sealer_1:
     reason: "Future validation"
     name: "SUNET/Vetenskapsrådet"
     contact_info: "info@sunet.se"
-    field_name: "Signature1"
-
-sealer_2:
-  grpc_server:
-    addr: "sealer_2:50051"
-    tls_enabled: true
-    private_key_path: "/etc/ssl/private/sealer_2.key"
-    certificate_chain_path: "/etc/ssl/private/sealer_2.pem"
-  pkcs11:
-    pin: "1234"
-    module: /usr/lib/softhsm/libsofthsm2.so
-    label: test_label
-    key_label: test_key_label
-    cert_label: test_cert_label
-    #slot: 0
-  metadata:
-    location: "Stockholm"
-    reason: "Future validation"
-    name: "SUNET/Vetenskapsrådet"
-    contact_info: "info@sunet.se"
-    field_name: "Signature1"
-
-validator_1:
-  grpc_server:
-    addr: "validator_1:50051"
-    tls_enabled: true
-    private_key_path: "/etc/ssl/private/validator_1.key"
-    certificate_chain_path: "/etc/ssl/private/validator_1.pem"
-  validation_certificates_path: "/validation_certificates"
-
-validator_2:
-  grpc_server:
-    addr: "validator_2:50051"
-    tls_enabled: true
-    private_key_path: "/etc/ssl/private/validator_2.key"
-    certificate_chain_path: "/etc/ssl/private/validator_2.pem"
-  validation_certificates_path: "/validation_certificates"

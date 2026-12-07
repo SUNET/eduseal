@@ -8,7 +8,7 @@ definitions:
   apiv1.PDFSignReply:
     properties:
       data:
-        $ref: '#/definitions/v1_sealer.SealReply'
+        $ref: '#/definitions/model.SealReply'
     type: object
   apiv1.PDFSignRequest:
     properties:
@@ -20,11 +20,40 @@ definitions:
   apiv1.PDFValidateReply:
     properties:
       data:
-        $ref: '#/definitions/v1_validator.ValidateReply'
+        $ref: '#/definitions/apiv1.ValidateReply'
     type: object
   apiv1.PDFValidateRequest:
     properties:
       pdf:
+        type: string
+    type: object
+  apiv1.ValidateReply:
+    properties:
+      coverage:
+        description: Coverage is one of UNCLEAR, CONTIGUOUS_BLOCK_FROM_START, ENTIRE_REVISION,
+          ENTIRE_FILE.
+        type: string
+      docmdp_ok:
+        description: DocMDPOK is false when disallowed modifications were made after
+          the document was sealed.
+        type: boolean
+      error:
+        type: string
+      intact_signature:
+        description: IntactSignature is true iff the signature is intact and covers
+          the entire file.
+        type: boolean
+      modification_level:
+        description: ModificationLevel is one of NONE, LTA_UPDATES, FORM_FILLING,
+          ANNOTATIONS, OTHER.
+        type: string
+      transaction_id:
+        type: string
+      valid_signature:
+        description: ValidSignature is true iff the signer chain is trusted, DocMDP
+          is satisfied and nothing was modified after sealing.
+        type: boolean
+      validation_backend:
         type: string
     type: object
   helpers.Error:
@@ -53,7 +82,7 @@ definitions:
       transaction_id:
         type: string
     type: object
-  v1_sealer.SealReply:
+  model.SealReply:
     properties:
       data:
         type: string
@@ -62,44 +91,6 @@ definitions:
       sealer_backend:
         type: string
       transaction_id:
-        type: string
-    type: object
-  v1_validator.ValidateReply:
-    properties:
-      coverage:
-        description: |-
-          coverage indicates how much of the file is covered by the signed byte
-          range. Values match pyHanko's SignatureCoverageLevel names
-          (UNCLEAR, CONTIGUOUS_BLOCK_FROM_START, ENTIRE_REVISION, ENTIRE_FILE).
-        type: string
-      docmdp_ok:
-        description: |-
-          docmdp_ok reports whether the certification-policy (DocMDP) check
-          succeeded. False indicates disallowed modifications were made after
-          the document was sealed.
-        type: boolean
-      error:
-        type: string
-      intact_signature:
-        description: |-
-          intact_signature is true iff the cryptographic signature is intact AND
-          the signature covers the entire file (no post-signature bytes appended).
-        type: boolean
-      modification_level:
-        description: |-
-          modification_level reports the severity of modifications made after
-          signing. Values match pyHanko's ModificationLevel names
-          (NONE, LTA_UPDATES, FORM_FILLING, ANNOTATIONS, OTHER).
-        type: string
-      transaction_id:
-        type: string
-      valid_signature:
-        description: |-
-          valid_signature is true iff the signature passes pyHanko's overall
-          trust judgment (bottom_line): signer chain trusted, DocMDP policy
-          satisfied and no disallowed modifications were made after signing.
-        type: boolean
-      validation_backend:
         type: string
     type: object
 info:

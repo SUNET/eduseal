@@ -1,59 +1,82 @@
+// Package configuration loads and validates the service configuration.
 package configuration
 
 import (
-	"context"
 	"eduseal/pkg/helpers"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
+	"github.com/creasty/defaults"
 	"github.com/kelseyhightower/envconfig"
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
+)
+
+// Services that can load a configuration.
+const (
+	APIGW  = "apigw"
+	Sealer = "sealer"
 )
 
 type envVars struct {
 	EduSealConfigYAML string `envconfig:"EDUSEAL_CONFIG_YAML" required:"true"`
 }
 
-// Parse parses config file from VC_CONFIG_YAML environment variable
-func Parse(ctx context.Context, logger *logger.Log) (*model.Cfg, error) {
-	logger.Info("Read environmental variable")
+// New reads the file named by EDUSEAL_CONFIG_YAML and validates the common section and the section of service.
+func New(service string, log *logger.Log) (*model.Cfg, error) {
+	log.Info("Read environmental variable")
+
 	env := envVars{}
 	if err := envconfig.Process("", &env); err != nil {
 		return nil, err
 	}
 
-	configPath := env.EduSealConfigYAML
+	path := filepath.Clean(env.EduSealConfigYAML)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+
+	if info.IsDir() {
+		return nil, helpers.ErrConfigIsFolder
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &model.Cfg{}
-
-	configFile, err := os.ReadFile(filepath.Clean(configPath))
-	if err != nil {
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
 		return nil, err
 	}
 
-	fileInfo, err := os.Stat(configPath)
-	if err != nil {
+	// Applied after unmarshalling: only fields still at their zero value get a default.
+	if err := defaults.Set(cfg); err != nil {
 		return nil, err
 	}
 
-	if fileInfo.IsDir() {
-		return nil, errors.New("config is a folder")
-	}
-
-	if err := yaml.Unmarshal(configFile, cfg); err != nil {
-		return nil, err
-	}
-
-	if cfg.Common.Queue.StreamReplicas == 0 {
-		cfg.Common.Queue.StreamReplicas = 3
-	}
-
-	if err := helpers.Check(ctx, cfg, cfg, logger); err != nil {
+	if err := validate(cfg, service); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
+}
+
+func validate(cfg *model.Cfg, service string) error {
+	if err := helpers.Check(&cfg.Common); err != nil {
+		return err
+	}
+
+	switch service {
+	case APIGW:
+		return helpers.Check(&cfg.APIGW)
+	case Sealer:
+		return helpers.Check(&cfg.Sealer)
+	default:
+		return fmt.Errorf("%w: %q", helpers.ErrUnknownService, service)
+	}
 }

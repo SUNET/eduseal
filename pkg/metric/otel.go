@@ -14,15 +14,15 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 )
 
-// Metric is a wrapper for opentelemetry metric
-type Metric struct {
+// Client is a wrapper for opentelemetry metric
+type Client struct {
 	Provider *sdkmetric.MeterProvider
 	exporter *otlpmetricgrpc.Exporter
 	log      *logger.Log
 	metric.Meter
 }
 
-func (c *Metric) newExporter(ctx context.Context, cfg *model.Cfg) error {
+func (c *Client) newExporter(ctx context.Context, cfg *model.Cfg) error {
 	exp, err := otlpmetricgrpc.New(ctx,
 		otlpmetricgrpc.WithInsecure(),
 		otlpmetricgrpc.WithEndpoint(cfg.Common.Metric.Addr),
@@ -36,7 +36,7 @@ func (c *Metric) newExporter(ctx context.Context, cfg *model.Cfg) error {
 	return nil
 }
 
-func (c *Metric) newProvider(serviceName string) {
+func (c *Client) newProvider(serviceName string) {
 	if c.exporter == nil {
 		panic("exporter is nil")
 	}
@@ -55,9 +55,9 @@ func (c *Metric) newProvider(serviceName string) {
 }
 
 // New return a new metric
-func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Log) (*Metric, error) {
-	m := &Metric{
-		log: log,
+func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Log) (*Client, error) {
+	m := &Client{
+		log: log.New("metric"),
 	}
 
 	// Exporter
@@ -71,13 +71,13 @@ func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Lo
 
 	m.Meter = otel.Meter(serviceName)
 
-	log.Info("Started")
+	m.log.Info("Started")
 
 	return m, nil
 }
 
-func NewForTesting(ctx context.Context, serviceName string) (*Metric, error) {
-	c := &Metric{}
+func NewForTesting(ctx context.Context, serviceName string) (*Client, error) {
+	c := &Client{}
 
 	// Provider
 	c.Provider = sdkmetric.NewMeterProvider()

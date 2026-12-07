@@ -12,24 +12,18 @@ services:
       - ./developer_tools/pki/apigw.crt:/etc/ssl/certs/apigw.crt:ro
       - ./developer_tools/pki/apigw.key:/etc/ssl/private/apigw.key:ro
       - ./developer_tools/pki/apigw.pem:/etc/ssl/private/apigw.pem:ro
+      - ./developer_tools/pki/rootCA.crt:/validation_roots/rootCA.crt:ro
     depends_on:
-      - validator_1
-      - validator_2
       - nats1
       - nats2
       - nats3
       - jaeger
-    links:
-      - validator_1
-      - validator_2
     networks:
       eduseal-dev-net:
         ipv4_address: 172.20.50.200
     environment:
       - "EDUSEAL_CONFIG_YAML=config.yaml"
       - "EDUSEAL_SERVICE_NAME=apigw"
-    # - "GRPC_GO_LOG_VERBOSITY_LEVEL=99"
-    # - "GRPC_GO_LOG_SEVERITY_LEVEL=info"
 
   sealer_1:
     container_name: "eduseal_dev_sealer_1"
@@ -38,13 +32,9 @@ services:
     volumes:
       - ./config.yaml:/config.yaml:ro
       - /var/log/sunet:/var/log/sunet
-      - ./developer_tools/pki/sealer_1.key:/etc/ssl/private/sealer_1.key:ro
-      - ./developer_tools/pki/sealer_1.pem:/etc/ssl/private/sealer_1.pem:ro
       - ./developer_tools/pki/rootCA.crt:/etc/ssl/certs/eduseal_root_CA.crt:ro
       - ./developer_tools/pki/document_sealing_private.der:/opt/sunet/pki/sealing.der:ro
       - ./developer_tools/pki/document_sealing.crt:/opt/sunet/pki/sealing.crt:ro
-    expose:
-      - 50051
     depends_on:
       - nats1
       - nats2
@@ -55,7 +45,6 @@ services:
     environment:
       - "EDUSEAL_CONFIG_YAML=config.yaml"
       - "EDUSEAL_SERVICE_NAME=sealer_1"
-      - "EDUSEAL_CONFIG_NAMESPACE=sealer_1"
 
   sealer_2:
     container_name: "eduseal_dev_sealer_2"
@@ -64,8 +53,6 @@ services:
     volumes:
       - ./config.yaml:/config.yaml:ro
       - /var/log/sunet:/var/log/sunet
-      - ./developer_tools/pki/sealer_2.key:/etc/ssl/private/sealer_2.key:ro
-      - ./developer_tools/pki/sealer_2.pem:/etc/ssl/private/sealer_2.pem:ro
       - ./developer_tools/pki/rootCA.crt:/etc/ssl/certs/eduseal_root_CA.crt:ro
       - ./developer_tools/pki/document_sealing_private.der:/opt/sunet/pki/sealing.der:ro
       - ./developer_tools/pki/document_sealing.crt:/opt/sunet/pki/sealing.crt:ro
@@ -73,55 +60,12 @@ services:
       - nats1
       - nats2
       - nats3
-    expose:
-      - 50051
     networks:
       eduseal-dev-net:
         ipv4_address: 172.20.50.15
     environment:
       - "EDUSEAL_CONFIG_YAML=config.yaml"
       - "EDUSEAL_SERVICE_NAME=sealer_2"
-      - "EDUSEAL_CONFIG_NAMESPACE=sealer_2"
-
-  validator_1:
-    container_name: "eduseal_dev_validator_1"
-    image: docker.sunet.se/eduseal/validator:dev
-    restart: always
-    volumes:
-      - ./config.yaml:/config.yaml:ro
-      - /var/log/sunet:/var/log/sunet
-      - ./developer_tools/pki/validator_1.key:/etc/ssl/private/validator_1.key:ro
-      - ./developer_tools/pki/validator_1.pem:/etc/ssl/private/validator_1.pem:ro
-      - ./developer_tools/pki/rootCA.crt:/validation_certificates/rootCA.crt:ro
-    expose:
-      - 50051
-    networks:
-      eduseal-dev-net:
-        ipv4_address: 172.20.50.16
-    environment:
-      - "EDUSEAL_CONFIG_YAML=config.yaml"
-      - "EDUSEAL_SERVICE_NAME=validator_1"
-      - "EDUSEAL_CONFIG_NAMESPACE=validator_1"
-
-  validator_2:
-    container_name: "eduseal_dev_validator_2"
-    image: docker.sunet.se/eduseal/validator:dev
-    restart: always
-    volumes:
-      - ./config.yaml:/config.yaml:ro
-      - /var/log/sunet:/var/log/sunet
-      - ./developer_tools/pki/validator_2.key:/etc/ssl/private/validator_2.key:ro
-      - ./developer_tools/pki/validator_2.pem:/etc/ssl/private/validator_2.pem:ro
-      - ./developer_tools/pki/rootCA.crt:/validation_certificates/rootCA.crt:ro
-    expose:
-      - 50051
-    networks:
-      eduseal-dev-net:
-        ipv4_address: 172.20.50.17
-    environment:
-      - "EDUSEAL_CONFIG_YAML=config.yaml"
-      - "EDUSEAL_SERVICE_NAME=validator_2"
-      - "EDUSEAL_CONFIG_NAMESPACE=validator_2"
 
   valkey-node-0:
     container_name: "eduseal_dev_valkey-node-0"
