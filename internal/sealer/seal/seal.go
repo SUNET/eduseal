@@ -85,6 +85,8 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", helpers.ErrAlreadySigned
 	}
 
+	inUse := inUseObjects(reader)
+
 	// SetInfo writes /Keywords in the same revision as the signature, so the signature covers it.
 	if err := doc.SetInfo("Keywords", "transaction_id:"+transactionID); err != nil {
 		return "", fmt.Errorf("%w: %w", helpers.ErrSealFailed, err)
@@ -110,11 +112,89 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", fmt.Errorf("%w: the seal changed the original bytes", helpers.ErrUnsupportedPDF)
 	}
 
+	if err := checkSealed(inUse, sealed.Bytes(), transactionID); err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrUnsupportedPDF, err)
+	}
+
 	if elapsed := time.Since(start); elapsed > slowSealLimit {
 		c.log.Error(nil, "sealing was slow", "transaction_id", transactionID, "seconds", elapsed.Seconds())
 	}
 
 	return base64.StdEncoding.EncodeToString(sealed.Bytes()), nil
+}
+
+// inUseObjects returns, by object number, the reference of every object that the cross-reference data of
+// the document marks as in use. The entry of a free object is the zero reference.
+func inUseObjects(reader *pdf.Reader) []pdf.Ptr {
+	xref := reader.Xref()
+	objects := make([]pdf.Ptr, len(xref))
+
+	for id := 1; id < len(xref); id++ {
+		if ptr := xref[id].Ptr(); ptr.GetID() == uint32(id) {
+			objects[id] = ptr
+		}
+	}
+
+	return objects
+}
+
+// checkSealed reads the sealed pdf the way any reader of the file does, from the last trailer, and returns an
+// error when the seal cannot be found there. pdfsign reports success for some inputs it cannot update, for
+// example when it fails to rewrite their trailer: the output then has a signature that nothing points at, or
+// objects of earlier revisions that no cross-reference table reaches.
+//
+// The signature itself is not verified here. This only checks that the document is what a verifier will see.
+func checkSealed(inUse []pdf.Ptr, sealed []byte, transactionID string) error {
+	doc, err := pdfsign.Open(bytes.NewReader(sealed), int64(len(sealed)))
+	if err != nil {
+		return fmt.Errorf("the sealed pdf cannot be read: %w", err)
+	}
+
+	reader := doc.Reader()
+	xref := reader.Xref()
+
+	// Every object of the original must still be in use with the same generation. A trailer that does not chain
+	// to the previous cross-reference section, or an update that lost the generation of an object, fails here.
+	for id, old := range inUse {
+		if old.GetID() == 0 {
+			continue
+		}
+
+		if id >= len(xref) || xref[id].Ptr() != old {
+			return fmt.Errorf("object %d %d of the original cannot be reached in the sealed pdf", old.GetID(), old.GetGen())
+		}
+	}
+
+	want := "transaction_id:" + transactionID
+	if got := reader.Trailer().Key("Info").Key("Keywords").Text(); got != want {
+		return fmt.Errorf("the keywords of the sealed pdf are %q, not %q", got, want)
+	}
+
+	signatures := 0
+
+	for signature, err := range doc.Signatures() {
+		if err != nil {
+			return fmt.Errorf("the signatures of the sealed pdf cannot be read: %w", err)
+		}
+
+		signatures++
+
+		byteRange := signature.ByteRange()
+		if len(byteRange) != 4 || byteRange[0] != 0 || byteRange[1] > byteRange[2] || byteRange[2]+byteRange[3] != int64(len(sealed)) {
+			return fmt.Errorf("the signature does not cover the whole file, its byte range is %v", byteRange)
+		}
+
+		// A signature value is a DER sequence. A placeholder that was never filled in is all zeros.
+		if value := signature.Contents(); len(value) == 0 || value[0] != 0x30 {
+			return errors.New("the signature of the sealed pdf holds no signature value")
+		}
+	}
+
+	if signatures != 1 {
+		return fmt.Errorf("the sealed pdf has %d signatures that a reader can reach, not 1", signatures)
+	}
+
+	return nil
 }
 
 // hasSignature reports whether the document already holds a signature.

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/digitorus/pdf"
+	"github.com/digitorus/pdfsign"
 	"github.com/digitorus/pdfsign/verify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,6 +114,193 @@ func classicPDF(infoGeneration int, subject string) []byte {
 	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /Info 4 %d R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, infoGeneration, xref)
 
 	return buf.Bytes()
+}
+
+// trailerPDF builds a one page pdf with a classic xref table whose trailer dictionary is the given text, with the
+// given line ending. Object 4 is the /Info dictionary.
+func trailerPDF(trailer, lineEnding string) []byte {
+	objects := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Count 1 /Kids [ 3 0 R ] >>",
+		"<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R /Resources << >> >>",
+		"<< /Title (trailer) >>",
+	}
+
+	var buf bytes.Buffer
+
+	buf.WriteString("%PDF-1.4")
+	buf.WriteString(lineEnding)
+
+	offsets := make([]int, len(objects))
+
+	for i, body := range objects {
+		offsets[i] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj%s%s%sendobj%s", i+1, lineEnding, body, lineEnding, lineEnding)
+	}
+
+	xref := buf.Len()
+
+	fmt.Fprintf(&buf, "xref%s0 %d%s0000000000 65535 f %s", lineEnding, len(objects)+1, lineEnding, lineEnding)
+
+	for _, offset := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n %s", offset, lineEnding)
+	}
+
+	fmt.Fprintf(&buf, "trailer%s%s%sstartxref%s%d%s%%%%EOF%s", lineEnding, trailer, lineEnding, lineEnding, xref, lineEnding, lineEnding)
+
+	return buf.Bytes()
+}
+
+// twoRevisionPDF is a pdf with two revisions: the second one adds object 5 and chains to the first with /Prev.
+func twoRevisionPDF(trailer string) []byte {
+	first := trailerPDF("<< /Size 5 /Root 1 0 R /Info 4 0 R >>", "\n")
+	firstXref := bytes.LastIndex(first, []byte("\nxref\n")) + 1
+
+	var buf bytes.Buffer
+
+	buf.Write(first)
+
+	object := buf.Len()
+
+	buf.WriteString("5 0 obj\n<< /Note (second revision) >>\nendobj\n")
+
+	xref := buf.Len()
+
+	fmt.Fprintf(&buf, "xref\n5 1\n%010d 00000 n \ntrailer\n", object)
+	fmt.Fprintf(&buf, trailer, firstXref)
+	fmt.Fprintf(&buf, "\nstartxref\n%d\n%%%%EOF\n", xref)
+
+	return buf.Bytes()
+}
+
+func TestSealTrailers(t *testing.T) {
+	client := newTestClient(t)
+
+	inputs := map[string][]byte{
+		"single spaces":                         trailerPDF("<< /Size 5 /Root 1 0 R /Info 4 0 R >>", "\n"),
+		"tabs at the start of lines":            trailerPDF("<<\n\t/Size 5\n\t/Root 1 0 R\n\t/Info 4 0 R\n>>", "\n"),
+		"CRLF line endings":                     trailerPDF("<<\r\n/Size 5\r\n/Root 1 0 R\r\n/Info 4 0 R\r\n>>", "\r\n"),
+		"key text inside a string":              trailerPDF("<< /Size 5 /Root 1 0 R /Info 4 0 R /Note (Size 5 and Root 1 0 R) >>", "\n"),
+		"a key that starts like /Size":          trailerPDF("<< /Size 5 /Root 1 0 R /Info 4 0 R /SizeHint 50 >>", "\n"),
+		"two revisions with single spaces":      twoRevisionPDF("<< /Size 6 /Root 1 0 R /Info 4 0 R /Prev %d >>"),
+		"two spaces between keys and values":    trailerPDF("<<  /Size  5  /Root  1 0 R  /Info 4 0 R  >>", "\n"),
+		"a value on a line of its own":          trailerPDF("<<\n/Size\n5\n/Root\n1 0 R\n/Info\n4 0 R\n>>", "\n"),
+		"a newline between /Root and its value": trailerPDF("<< /Size 5 /Root\n 1 0 R /Info 4 0 R >>", "\n"),
+		"two revisions with two spaces":         twoRevisionPDF("<<  /Size  6  /Root  1 0 R  /Info 4 0 R  /Prev  %d  >>"),
+	}
+
+	// pdfsign rewrites the classic trailer by editing its text, and a spacing that it does not expect leaves the new
+	// trailer pointing at the old revision. pdfsign still reports success, so Seal has to notice.
+	unreachable := map[string]bool{
+		"two spaces between keys and values":    true,
+		"a value on a line of its own":          true,
+		"a newline between /Root and its value": true,
+		"two revisions with two spaces":         true,
+	}
+
+	for name, raw := range inputs {
+		t.Run(name, func(t *testing.T) {
+			out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+
+			if unreachable[name] {
+				assert.ErrorIs(t, err, helpers.ErrUnsupportedPDF)
+				assert.Empty(t, out, "a document without a reachable seal must not be returned")
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			sealed, err := base64.StdEncoding.DecodeString(out)
+			require.NoError(t, err)
+
+			resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
+			require.NoError(t, err)
+			require.Len(t, resp.Signers, 1)
+			assert.True(t, resp.Signers[0].ValidSignature)
+		})
+	}
+}
+
+func TestCheckSealed(t *testing.T) {
+	client := newTestClient(t)
+
+	raw := classicPDF(0, "plain subject")
+
+	doc, err := pdfsign.Open(bytes.NewReader(raw), int64(len(raw)))
+	require.NoError(t, err)
+
+	inUse := inUseObjects(doc.Reader())
+
+	out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+	require.NoError(t, err)
+
+	sealed, err := base64.StdEncoding.DecodeString(out)
+	require.NoError(t, err)
+
+	t.Run("a sealed pdf passes", func(t *testing.T) {
+		assert.NoError(t, checkSealed(inUse, sealed, "abc-123"))
+	})
+
+	t.Run("keywords of another transaction", func(t *testing.T) {
+		err := checkSealed(inUse, sealed, "abc-999")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "keywords")
+	})
+
+	t.Run("the original is not what the sealed pdf continues", func(t *testing.T) {
+		other := trailerPDF("<< /Size 5 /Root 1 0 R /Info 4 0 R >>", "\n")
+
+		otherDoc, err := pdfsign.Open(bytes.NewReader(other), int64(len(other)))
+		require.NoError(t, err)
+
+		// A fifth object that the sealed pdf does not have in use.
+		inUse := append(inUseObjects(otherDoc.Reader()), pdf.NewPtr(40, 0))
+
+		err = checkSealed(inUse, sealed, "abc-123")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "object 40 0")
+	})
+
+	t.Run("bytes after the signature", func(t *testing.T) {
+		err := checkSealed(inUse, append(bytes.Clone(sealed), "\n% appended\n"...), "abc-123")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cover the whole file")
+	})
+
+	t.Run("a pdf that is not readable", func(t *testing.T) {
+		err := checkSealed(inUse, []byte("not a pdf"), "abc-123")
+		assert.Error(t, err)
+	})
+
+	t.Run("a pdf with the right keywords but without a signature", func(t *testing.T) {
+		// The subject ends its string early and adds the keywords that a seal would add, so only the signature is missing.
+		unsigned := classicPDF(0, "x) /Keywords (transaction_id:abc-123")
+
+		unsignedDoc, err := pdfsign.Open(bytes.NewReader(unsigned), int64(len(unsigned)))
+		require.NoError(t, err)
+
+		err = checkSealed(inUseObjects(unsignedDoc.Reader()), unsigned, "abc-123")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "0 signatures")
+	})
+
+	t.Run("a signature value that was never filled in", func(t *testing.T) {
+		start := bytes.Index(sealed, []byte("/Contents<")) + len("/Contents<")
+		end := start + bytes.IndexByte(sealed[start:], '>')
+
+		empty := bytes.Clone(sealed)
+		copy(empty[start:end], bytes.Repeat([]byte("0"), end-start))
+
+		err := checkSealed(inUse, empty, "abc-123")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no signature value")
+	})
+
+	t.Run("a pdf that has not been sealed at all", func(t *testing.T) {
+		err := checkSealed(inUse, raw, "abc-123")
+		require.Error(t, err)
+	})
 }
 
 func TestSeal(t *testing.T) {
