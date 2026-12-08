@@ -91,6 +91,28 @@ func TestNew(t *testing.T) {
 		assert.Equal(t, 500*time.Millisecond, cfg.Sealer.SealRetry.Delay())
 	})
 
+	t.Run("partial retry override keeps the other defaults", func(t *testing.T) {
+		writeConfig(t, commonYAML+sealerYAML+"  seal_retry:\n    retry_delay: 0.5\n  queue_retry:\n    max_retries: 4\n")
+
+		cfg, err := New(Sealer, log)
+		require.NoError(t, err)
+
+		assert.Equal(t, 3, cfg.Sealer.SealRetry.MaxRetries)
+		assert.Equal(t, 500*time.Millisecond, cfg.Sealer.SealRetry.Delay())
+		assert.Equal(t, 4, cfg.Sealer.QueueRetry.MaxRetries)
+		assert.Equal(t, 3*time.Second, cfg.Sealer.QueueRetry.Delay())
+	})
+
+	t.Run("explicit zero delay is kept", func(t *testing.T) {
+		writeConfig(t, commonYAML+sealerYAML+"  seal_retry:\n    retry_delay: 0\n")
+
+		cfg, err := New(Sealer, log)
+		require.NoError(t, err)
+
+		assert.Equal(t, 3, cfg.Sealer.SealRetry.MaxRetries)
+		assert.Zero(t, cfg.Sealer.SealRetry.Delay())
+	})
+
 	t.Run("apigw does not need the sealer section", func(t *testing.T) {
 		writeConfig(t, commonYAML+apigwYAML)
 
@@ -101,7 +123,7 @@ func TestNew(t *testing.T) {
 	})
 
 	t.Run("apigw verifier gets defaults", func(t *testing.T) {
-		writeConfig(t, commonYAML+strings.Replace(apigwYAML, "    validation_certificates_path: /validation_roots\n", "    max_concurrent: 0\n", 1))
+		writeConfig(t, commonYAML+strings.Replace(apigwYAML, "  verifier:\n    validation_certificates_path: /validation_roots\n", "  verifier: {}\n", 1))
 
 		cfg, err := New(APIGW, log)
 		require.NoError(t, err)
@@ -110,11 +132,13 @@ func TestNew(t *testing.T) {
 		assert.Equal(t, 8, cfg.APIGW.Verifier.MaxConcurrent)
 	})
 
-	t.Run("apigw negative max_concurrent is rejected", func(t *testing.T) {
-		writeConfig(t, commonYAML+apigwYAML+"    max_concurrent: -1\n")
+	t.Run("apigw non-positive max_concurrent is rejected", func(t *testing.T) {
+		for _, value := range []string{"-1", "0"} {
+			writeConfig(t, commonYAML+apigwYAML+"    max_concurrent: "+value+"\n")
 
-		_, err := New(APIGW, log)
-		assert.Error(t, err)
+			_, err := New(APIGW, log)
+			assert.Error(t, err, value)
+		}
 	})
 
 	t.Run("sealer without token is rejected", func(t *testing.T) {

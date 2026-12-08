@@ -49,13 +49,14 @@ func New(service string, log *logger.Log) (*model.Cfg, error) {
 		return nil, err
 	}
 
+	// Defaults go in first and the file is decoded over them. A field missing from the file keeps
+	// its default, also inside a section that is only partly set, and a zero in the file stays zero.
 	cfg := &model.Cfg{}
-	if err := yaml.Unmarshal(raw, cfg); err != nil {
+	if err := defaults.Set(cfg); err != nil {
 		return nil, err
 	}
 
-	// Applied after unmarshalling: only fields still at their zero value get a default.
-	if err := defaults.Set(cfg); err != nil {
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
 		return nil, err
 	}
 

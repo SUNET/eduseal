@@ -31,6 +31,9 @@ type publisher interface {
 	PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error)
 }
 
+// defaultHeartbeat is used when the consumer reports no acknowledgement deadline.
+const defaultHeartbeat = 250 * time.Millisecond
+
 // Service pulls one seal request at a time.
 type Service struct {
 	cfg      *model.Cfg
@@ -42,6 +45,9 @@ type Service struct {
 	js       jetstream.JetStream
 	consumer jetstream.Consumer
 	reloader *certreloader.Client
+
+	// heartbeat is how often a message in progress is reported to the server.
+	heartbeat time.Duration
 
 	// handling is held while one message is sealed. Close takes it to wait for that seal.
 	handling sync.Mutex
@@ -87,7 +93,9 @@ func New(ctx context.Context, cfg *model.Cfg, sealer Sealer, session Session, ba
 		return nil, err
 	}
 
-	s.log.Info("Started")
+	s.heartbeat = heartbeatInterval(s.consumer.CachedInfo())
+
+	s.log.Info("Started", "heartbeat", s.heartbeat.String())
 
 	return s, nil
 }
@@ -133,7 +141,75 @@ func (s *Service) closeReloader() {
 	}
 }
 
+// heartbeatInterval returns a third of the shortest time the server waits for an acknowledgement,
+// so a message in progress is reported well before the server redelivers it.
+// When BackOff is set, the server uses it instead of AckWait.
+func heartbeatInterval(info *jetstream.ConsumerInfo) time.Duration {
+	if info == nil {
+		return defaultHeartbeat
+	}
+
+	shortest := info.Config.AckWait
+
+	if len(info.Config.BackOff) > 0 {
+		shortest = info.Config.BackOff[0]
+
+		for _, wait := range info.Config.BackOff {
+			shortest = min(shortest, wait)
+		}
+	}
+
+	if shortest <= 0 {
+		return defaultHeartbeat
+	}
+
+	return shortest / 3
+}
+
+// keepAlive reports msg as in progress now and then every s.heartbeat, until the returned function is called.
+func (s *Service) keepAlive(msg jetstream.Msg, msgID string) (stop func()) {
+	interval := s.heartbeat
+	if interval <= 0 {
+		interval = defaultHeartbeat
+	}
+
+	report := func() {
+		// A message that is already acknowledged needs no more reports.
+		if err := msg.InProgress(); err != nil && !errors.Is(err, jetstream.ErrMsgAlreadyAckd) {
+			s.log.Error(err, "failed to mark message in progress", "msg_id", msgID)
+		}
+	}
+
+	report()
+
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				report()
+			}
+		}
+	}()
+
+	return func() {
+		close(done)
+		<-stopped
+	}
+}
+
 // handle seals one message. An in-flight seal is never cancelled by ctx.
+// The message is reported as in progress until handle returns, because the server redelivers it
+// after the first BackOff step, which is shorter than one seal.
 func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) error {
 	s.handling.Lock()
 	defer s.handling.Unlock()
@@ -144,9 +220,7 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 
 	msgID := msg.Headers().Get("Nats-Msg-Id")
 
-	if err := msg.InProgress(); err != nil {
-		s.log.Error(err, "failed to mark message in progress", "msg_id", msgID)
-	}
+	defer s.keepAlive(msg, msgID)()
 
 	var req model.SealRequest
 	if err := json.Unmarshal(msg.Data(), &req); err != nil {
@@ -180,10 +254,6 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 		}
 
 		time.Sleep(retry.Delay())
-
-		if err := msg.InProgress(); err != nil {
-			s.log.Error(err, "failed to mark message in progress", "msg_id", msgID)
-		}
 
 		if err := s.session.Reopen(); err != nil {
 			s.log.Error(err, "pkcs11 session re-init failed", "msg_id", msgID)

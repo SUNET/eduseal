@@ -7,6 +7,7 @@ import (
 	"eduseal/pkg/model"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,11 +25,12 @@ type fakeMsg struct {
 
 	acked, naked, termed bool
 	nakDelay             time.Duration
+	inProgress           atomic.Int32
 }
 
 func (m *fakeMsg) Data() []byte         { return m.data }
 func (m *fakeMsg) Headers() nats.Header { return m.headers }
-func (m *fakeMsg) InProgress() error    { return nil }
+func (m *fakeMsg) InProgress() error    { m.inProgress.Add(1); return nil }
 func (m *fakeMsg) Ack() error           { m.acked = true; return nil }
 func (m *fakeMsg) Term() error          { m.termed = true; return nil }
 func (m *fakeMsg) Nak() error           { m.naked = true; return nil }
@@ -55,10 +57,13 @@ func (p *fakePublisher) PublishMsg(_ context.Context, msg *nats.Msg, _ ...jetstr
 type fakeSealer struct {
 	calls  int
 	failed int
+	delay  time.Duration
 }
 
-// Seal fails the first `failed` calls.
+// Seal takes `delay` and fails the first `failed` calls.
 func (s *fakeSealer) Seal(_, _ string) (string, error) {
+	time.Sleep(s.delay)
+
 	s.calls++
 	if s.calls <= s.failed {
 		return "", helpers.ErrSealFailed
@@ -159,6 +164,19 @@ func TestHandle(t *testing.T) {
 		assert.False(t, msg.naked)
 	})
 
+	t.Run("message is kept in progress for the whole seal", func(t *testing.T) {
+		service := newService(&fakeSealer{delay: 100 * time.Millisecond}, &fakeSession{})
+		service.heartbeat = 10 * time.Millisecond
+
+		msg, js := newMsg(t), &fakePublisher{}
+
+		require.NoError(t, service.handle(t.Context(), js, msg))
+
+		assert.True(t, msg.acked)
+		// One report at the start, then one per heartbeat while the seal runs.
+		assert.GreaterOrEqual(t, msg.inProgress.Load(), int32(5))
+	})
+
 	t.Run("message after close is nacked, not sealed", func(t *testing.T) {
 		sealer := &fakeSealer{}
 		service := newService(sealer, &fakeSession{})
@@ -171,6 +189,26 @@ func TestHandle(t *testing.T) {
 		assert.True(t, msg.naked)
 		assert.Zero(t, sealer.calls)
 		assert.Empty(t, js.published)
+	})
+}
+
+func TestHeartbeatInterval(t *testing.T) {
+	info := func(ackWait time.Duration, backOff ...time.Duration) *jetstream.ConsumerInfo {
+		return &jetstream.ConsumerInfo{Config: jetstream.ConsumerConfig{AckWait: ackWait, BackOff: backOff}}
+	}
+
+	t.Run("backoff replaces ack wait", func(t *testing.T) {
+		got := heartbeatInterval(info(30*time.Second, 600*time.Millisecond, time.Second, 2*time.Second))
+		assert.Equal(t, 200*time.Millisecond, got)
+	})
+
+	t.Run("ack wait without backoff", func(t *testing.T) {
+		assert.Equal(t, 10*time.Second, heartbeatInterval(info(30*time.Second)))
+	})
+
+	t.Run("unknown deadline uses the default", func(t *testing.T) {
+		assert.Equal(t, defaultHeartbeat, heartbeatInterval(nil))
+		assert.Equal(t, defaultHeartbeat, heartbeatInterval(info(0)))
 	})
 }
 
