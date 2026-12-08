@@ -95,7 +95,7 @@ Errors come from `pkg/helpers`. Errors about the pdf itself are sent to the call
 4. Set the keyword `transaction_id:<id>`.
 5. Create the signer from `cert_label` and `key_label`, with raw-mechanism semantics (`CKM_RSA_PKCS` over a DigestInfo built in Go). Embed the signer certificate only.
 6. Sign incrementally with `adbe.pkcs7.detached`, SHA-256 and the `metadata.*` values. The field is named `Signature 1` by `pdfsign`.
-7. Check that the output starts with the input bytes, else return `helpers.ErrUnsupportedPDF`. `pdfsign` finds its signature placeholders by searching the whole output, so input that contains the same text would be overwritten.
+7. Check that the output starts with the input bytes, else return `helpers.ErrUnsupportedPDF`. This is a guard: older `pdfsign` versions searched the whole output for their signature placeholders, so input that contained the same text was overwritten. The `masv3971/pdfsign` fork fixes that from commit `036833f`, which also keeps the generation number of an updated object. The check turns any future regression into an error.
 8. Return standard base64 of the output. Log an error if sealing takes more than 4s.
 
 ### PKCS#11

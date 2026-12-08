@@ -68,7 +68,7 @@ github.com/creasty/defaults
 # github.com/digitorus/pdf v0.3.0
 ## explicit; go 1.23
 github.com/digitorus/pdf
-# github.com/digitorus/pdfsign v1.0.0 => github.com/masv3971/pdfsign v0.0.0-20261207083420-9aac98212621
+# github.com/digitorus/pdfsign v1.0.0 => github.com/masv3971/pdfsign v0.0.0-20261208110131-036833f88326
 ## explicit; go 1.27.0
 github.com/digitorus/pdfsign
 github.com/digitorus/pdfsign/extract
@@ -693,4 +693,4 @@ google.golang.org/protobuf/types/known/wrapperspb
 # gopkg.in/yaml.v3 v3.0.1
 ## explicit
 gopkg.in/yaml.v3
-# github.com/digitorus/pdfsign => github.com/masv3971/pdfsign v0.0.0-20261207083420-9aac98212621
+# github.com/digitorus/pdfsign => github.com/masv3971/pdfsign v0.0.0-20261208110131-036833f88326

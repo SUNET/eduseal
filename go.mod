@@ -104,4 +104,4 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-replace github.com/digitorus/pdfsign => github.com/masv3971/pdfsign v0.0.0-20261207083420-9aac98212621
+replace github.com/digitorus/pdfsign => github.com/masv3971/pdfsign v0.0.0-20261208110131-036833f88326

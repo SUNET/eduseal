@@ -103,8 +103,9 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", fmt.Errorf("%w: %w", helpers.ErrSealFailed, err)
 	}
 
-	// The seal is an incremental update. pdfsign finds its signature placeholders by searching the whole
-	// output, so input that contains the same text gets overwritten and the seal ends up in the wrong place.
+	// The seal is an incremental update, so the output must start with the input. This holds for every
+	// input with the pinned pdfsign. The check stays as a guard: a library that changes the original bytes
+	// would otherwise return a document without a valid seal, and no error.
 	if !bytes.HasPrefix(sealed.Bytes(), pdfBytes) {
 		return "", fmt.Errorf("%w: the seal changed the original bytes", helpers.ErrUnsupportedPDF)
 	}

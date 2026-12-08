@@ -74,12 +74,21 @@ func loadFixture(t *testing.T, name string) string {
 }
 
 // classicPDF builds a one page pdf with a classic xref table and the given /Subject in /Info.
-func classicPDF(subject string) []byte {
+// The /Info dictionary is object 4 and has the given generation number.
+func classicPDF(infoGeneration int, subject string) []byte {
 	objects := []string{
 		"<< /Type /Catalog /Pages 2 0 R >>",
 		"<< /Type /Pages /Count 1 /Kids [ 3 0 R ] >>",
 		"<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R /Resources << >> >>",
 		"<< /Title (classic) /Subject (" + subject + ") >>",
+	}
+
+	generation := func(i int) int {
+		if i == 3 {
+			return infoGeneration
+		}
+
+		return 0
 	}
 
 	var buf bytes.Buffer
@@ -90,18 +99,18 @@ func classicPDF(subject string) []byte {
 
 	for i, body := range objects {
 		offsets[i] = buf.Len()
-		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", i+1, body)
+		fmt.Fprintf(&buf, "%d %d obj\n%s\nendobj\n", i+1, generation(i), body)
 	}
 
 	xref := buf.Len()
 
 	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
 
-	for _, offset := range offsets {
-		fmt.Fprintf(&buf, "%010d 00000 n \n", offset)
+	for i, offset := range offsets {
+		fmt.Fprintf(&buf, "%010d %05d n \n", offset, generation(i))
 	}
 
-	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /Info 4 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /Info 4 %d R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, infoGeneration, xref)
 
 	return buf.Bytes()
 }
@@ -149,16 +158,52 @@ func TestSeal(t *testing.T) {
 		assert.ErrorIs(t, err, helpers.ErrAlreadySigned)
 	})
 
-	t.Run("pdf that contains the signature placeholder is rejected", func(t *testing.T) {
+	t.Run("pdf that contains the signature placeholder text is sealed without touching it", func(t *testing.T) {
 		// The text of the byte range and contents placeholders, with more zeros than any signature needs.
+		// pdfsign used to find this text before its own placeholders and write the signature over it.
 		placeholders := "/ByteRange[0 ********** ********** **********] /Contents<" + strings.Repeat("0", 10000) + ">"
+		raw := classicPDF(0, placeholders)
 
-		_, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(classicPDF(placeholders)))
-		assert.ErrorIs(t, err, helpers.ErrUnsupportedPDF)
+		out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+		require.NoError(t, err)
+
+		sealed, err := base64.StdEncoding.DecodeString(out)
+		require.NoError(t, err)
+
+		assert.True(t, bytes.HasPrefix(sealed, raw), "the seal must only append to the input")
+
+		resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
+		require.NoError(t, err)
+		require.Len(t, resp.Signers, 1)
+		assert.True(t, resp.Signers[0].ValidSignature)
+	})
+
+	t.Run("info dictionary with generation 1 is updated as generation 1", func(t *testing.T) {
+		raw := classicPDF(1, "plain subject")
+
+		out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+		require.NoError(t, err)
+
+		sealed, err := base64.StdEncoding.DecodeString(out)
+		require.NoError(t, err)
+
+		// The reader of pdfsign finds the dictionary through the trailer whatever its generation is, so the
+		// bytes of the update are checked. A strict reader follows /Info 4 1 R to the object 4 1 only.
+		update := string(sealed[len(raw):])
+
+		assert.Contains(t, update, "\n4 1 obj\n")
+		assert.NotContains(t, update, "\n4 0 obj\n")
+		assert.Regexp(t, `(?m)^4 1\r?\n\d{10} 00001 n`, update)
+		assert.Contains(t, update, "/Info 4 1 R")
+		assert.Contains(t, update[:strings.Index(update, "xref")], "transaction_id:abc-123")
+
+		// A second seal is refused because of the signature, not because /Info went missing.
+		_, err = client.Seal("abc-124", base64.URLEncoding.EncodeToString(sealed))
+		assert.ErrorIs(t, err, helpers.ErrAlreadySigned)
 	})
 
 	t.Run("classic pdf without placeholder text is sealed", func(t *testing.T) {
-		raw := classicPDF("plain subject")
+		raw := classicPDF(0, "plain subject")
 
 		out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
 		require.NoError(t, err)
