@@ -4,6 +4,7 @@ package queue
 import (
 	"context"
 	"eduseal/pkg/certreloader"
+	"eduseal/pkg/helpers"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
 	"encoding/json"
@@ -210,6 +211,9 @@ func (s *Service) keepAlive(msg jetstream.Msg, msgID string) (stop func()) {
 // handle seals one message. An in-flight seal is never cancelled by ctx.
 // The message is reported as in progress until handle returns, because the server redelivers it
 // after the first BackOff step, which is shorter than one seal.
+//
+// A pdf that cannot be sealed is not retried, since another attempt gives the same answer and the
+// HSM session is fine. The reason goes to the caller in the reply instead, as the title of the error.
 func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) error {
 	s.handling.Lock()
 	defer s.handling.Unlock()
@@ -249,7 +253,7 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 
 		s.log.Info("Seal attempt failed", "attempt", attempt, "error", sealErr.Error(), "msg_id", msgID)
 
-		if attempt == retry.MaxRetries {
+		if helpers.InputError(sealErr) != nil || attempt == retry.MaxRetries {
 			break
 		}
 
@@ -260,16 +264,23 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 		}
 	}
 
-	if sealErr != nil {
+	reply := model.SealReply{
+		TransactionID: req.TransactionID,
+		SealerBackend: s.backend,
+	}
+
+	switch inputErr := helpers.InputError(sealErr); {
+	case sealErr == nil:
+		reply.Data = sealed
+	case inputErr != nil:
+		s.log.Info("Rejecting pdf", "reason", inputErr.Title, "msg_id", msgID)
+		reply.Error = inputErr.Title
+	default:
 		s.log.Error(sealErr, "all seal attempts failed, nacking", "msg_id", msgID)
 		return msg.NakWithDelay(retry.Delay())
 	}
 
-	payload, err := json.Marshal(model.SealReply{
-		TransactionID: req.TransactionID,
-		Data:          sealed,
-		SealerBackend: s.backend,
-	})
+	payload, err := json.Marshal(reply)
 	if err != nil {
 		return errors.Join(err, msg.NakWithDelay(retry.Delay()))
 	}

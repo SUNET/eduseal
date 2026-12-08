@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"iter"
 	"time"
 
 	"github.com/digitorus/pdf"
@@ -74,6 +75,16 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", helpers.ErrNoInfoDictionary
 	}
 
+	// A second signature leaves the first one without full coverage, so no seal on the file would validate.
+	signed, err := hasSignature(doc)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrInvalidPDF, err)
+	}
+
+	if signed {
+		return "", helpers.ErrAlreadySigned
+	}
+
 	// SetInfo writes /Keywords in the same revision as the signature, so the signature covers it.
 	if err := doc.SetInfo("Keywords", "transaction_id:"+transactionID); err != nil {
 		return "", fmt.Errorf("%w: %w", helpers.ErrSealFailed, err)
@@ -92,11 +103,34 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", fmt.Errorf("%w: %w", helpers.ErrSealFailed, err)
 	}
 
+	// The seal is an incremental update. pdfsign finds its signature placeholders by searching the whole
+	// output, so input that contains the same text gets overwritten and the seal ends up in the wrong place.
+	if !bytes.HasPrefix(sealed.Bytes(), pdfBytes) {
+		return "", fmt.Errorf("%w: the seal changed the original bytes", helpers.ErrUnsupportedPDF)
+	}
+
 	if elapsed := time.Since(start); elapsed > slowSealLimit {
 		c.log.Error(nil, "sealing was slow", "transaction_id", transactionID, "seconds", elapsed.Seconds())
 	}
 
 	return base64.StdEncoding.EncodeToString(sealed.Bytes()), nil
+}
+
+// hasSignature reports whether the document already holds a signature.
+func hasSignature(doc *pdfsign.Document) (bool, error) {
+	next, stop := iter.Pull2(doc.Signatures())
+	defer stop()
+
+	signature, err, ok := next()
+	if !ok {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return signature != nil, nil
 }
 
 // skipRevocation embeds no OCSP or CRL data, so sealing makes no network calls.

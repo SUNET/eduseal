@@ -82,18 +82,21 @@ Reproduces the behaviour of the former Python sealer.
 - Fetch one message at a time with a 1s timeout. Call `InProgress()` before and during retries.
 - Input JSON is `{transaction_id, data}`. Output goes to subject `CACHE` as `{transaction_id, data, error, sealer_backend}` with the `Nats-Msg-Id` header copied over, then `Ack()`.
 - Retry loop: `seal_retry.max_retries` (default 3) with `retry_delay` (default 2s). Re-init the PKCS#11 session between attempts. After the last failure, `Nak(delay)` and publish nothing.
+- A pdf that cannot be sealed (see `helpers.InputError`) is not retried and does not re-init the session. The sealer publishes `{transaction_id, error, sealer_backend}` to `CACHE`, with the error title in `error`, and acks the request. apigw stores it and answers `GET /api/v1/pdf/{transaction_id}` with 400 and that title, so the caller learns why there is no seal.
 - On publish or ack failure, `Nak` and return the error.
 
 ### Seal logic
-Errors come from `pkg/helpers`. A failed seal is never sent to the caller: after the retries the message is nacked, so the error only appears in the sealer log.
+Errors come from `pkg/helpers`. Errors about the pdf itself are sent to the caller, as described above. Any other failure, for example an HSM error, is retried and then nacked, so it only appears in the sealer log.
 
 1. Decode `data` as URL-safe base64. Error: `helpers.ErrNotBase64`.
 2. Parse the PDF. Error: `helpers.ErrInvalidPDF`.
-3. If the trailer has `/Encrypt`, return `helpers.ErrEncryptedPDF`.
+3. If the trailer has `/Encrypt`, return `helpers.ErrEncryptedPDF`. Without an `/Info` dictionary, return `helpers.ErrNoInfoDictionary`.
+3b. If the pdf already holds a signature, return `helpers.ErrAlreadySigned`: a second signature leaves the first one without full coverage, so the document would not validate.
 4. Set the keyword `transaction_id:<id>`.
 5. Create the signer from `cert_label` and `key_label`, with raw-mechanism semantics (`CKM_RSA_PKCS` over a DigestInfo built in Go). Embed the signer certificate only.
 6. Sign incrementally with `adbe.pkcs7.detached`, SHA-256 and the `metadata.*` values. The field is named `Signature 1` by `pdfsign`.
-7. Return standard base64 of the output. Log an error if sealing takes more than 4s.
+7. Check that the output starts with the input bytes, else return `helpers.ErrUnsupportedPDF`. `pdfsign` finds its signature placeholders by searching the whole output, so input that contains the same text would be overwritten.
+8. Return standard base64 of the output. Log an error if sealing takes more than 4s.
 
 ### PKCS#11
 - Settings: `module`, `label` (token), `pin`, optional `slot`, `key_label`, `cert_label`.

@@ -99,7 +99,7 @@ const docTemplate = `{
         },
         "/pdf/{transaction_id}": {
             "get": {
-                "description": "fetch a sealed pdf",
+                "description": "fetch a sealed pdf. A document that the sealer rejected gives 400 with the reason as the error title: not_base64, invalid_pdf, encrypted_pdf, no_info_dictionary, already_signed or unsupported_pdf.",
                 "consumes": [
                     "application/json"
                 ],
@@ -236,6 +236,9 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "data": {
+                    "type": "string"
+                },
+                "error": {
                     "type": "string"
                 },
                 "message": {

@@ -73,18 +73,20 @@ func (q *cacheQueue) handle(ctx context.Context, msg jetstream.Msg) {
 
 	q.log.Info("Received message", "subject", msg.Subject(), "transaction_id", msg.Headers().Get("Nats-Msg-Id"))
 
-	document := &model.Document{}
-	if err := json.Unmarshal(msg.Data(), document); err != nil {
+	reply := &model.SealReply{}
+	if err := json.Unmarshal(msg.Data(), reply); err != nil {
 		q.log.Error(err, "Failed to unmarshal")
 		q.nak(msg)
 
 		return
 	}
 
+	// A reply with an error holds no document. The caller gets the error when it fetches the document.
 	if err := q.service.kv.Doc.SaveSigned(ctx, &model.Document{
-		TransactionID: document.TransactionID,
-		Data:          document.Data,
-		SealerBackend: document.SealerBackend,
+		TransactionID: reply.TransactionID,
+		Data:          reply.Data,
+		SealerBackend: reply.SealerBackend,
+		Error:         reply.Error,
 	}); err != nil {
 		q.log.Error(err, "Failed to cache signed document")
 		q.nak(msg)

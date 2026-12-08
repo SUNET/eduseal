@@ -133,6 +133,21 @@ func TestSaveSigned_OK(t *testing.T) {
 	assert.Equal(t, int64(10), mb.ttls[key])
 }
 
+func TestSaveSigned_SealError(t *testing.T) {
+	mb := newMockBackend()
+	c := newTestClient(t, mb)
+	ctx := context.Background()
+
+	err := c.Doc.SaveSigned(ctx, &model.Document{TransactionID: "tx-9", SealerBackend: "sealer_1", Error: "already_signed"})
+	require.NoError(t, err)
+	assert.Equal(t, "already_signed", mb.store["doc:tx-9:signed"]["error"])
+
+	doc, err := c.Doc.GetSigned(ctx, "tx-9")
+	require.NoError(t, err)
+	assert.Equal(t, "already_signed", doc.Error)
+	assert.Empty(t, doc.Data)
+}
+
 func TestSaveSigned_NoTransactionID(t *testing.T) {
 	mb := newMockBackend()
 	c := newTestClient(t, mb)

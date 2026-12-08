@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -18,6 +19,10 @@ var (
 	ErrNotBase64 = NewError("not_base64")
 	// ErrNoInfoDictionary is returned when the pdf has no document information dictionary
 	ErrNoInfoDictionary = NewError("no_info_dictionary")
+	// ErrAlreadySigned is returned when the input pdf already holds a signature
+	ErrAlreadySigned = NewError("already_signed")
+	// ErrUnsupportedPDF is returned when the pdf holds content that the sealer cannot update safely
+	ErrUnsupportedPDF = NewError("unsupported_pdf")
 	// ErrSealFailed is returned when signing a pdf fails
 	ErrSealFailed = NewError("seal_failed")
 
@@ -62,6 +67,27 @@ var (
 	// ErrEmptyPDF is returned when the PDF is empty
 	ErrEmptyPDF = NewError("empty_pdf")
 )
+
+// inputErrors are the errors that mean the pdf itself cannot be sealed, so a retry cannot help.
+var inputErrors = []*Error{
+	ErrNotBase64,
+	ErrInvalidPDF,
+	ErrEncryptedPDF,
+	ErrNoInfoDictionary,
+	ErrAlreadySigned,
+	ErrUnsupportedPDF,
+}
+
+// InputError returns the input error that err wraps, or nil when the cause is not the pdf itself.
+func InputError(err error) *Error {
+	for _, inputErr := range inputErrors {
+		if errors.Is(err, inputErr) {
+			return inputErr
+		}
+	}
+
+	return nil
+}
 
 type Error struct {
 	Title   string `json:"title" `

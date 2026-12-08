@@ -7,6 +7,7 @@ import (
 	"eduseal/pkg/model"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,13 +59,19 @@ type fakeSealer struct {
 	calls  int
 	failed int
 	delay  time.Duration
+	err    error
 }
 
-// Seal takes `delay` and fails the first `failed` calls.
+// Seal takes `delay`, always fails with `err` when it is set, and otherwise fails the first `failed` calls.
 func (s *fakeSealer) Seal(_, _ string) (string, error) {
 	time.Sleep(s.delay)
 
 	s.calls++
+
+	if s.err != nil {
+		return "", s.err
+	}
+
 	if s.calls <= s.failed {
 		return "", helpers.ErrSealFailed
 	}
@@ -142,6 +149,48 @@ func TestHandle(t *testing.T) {
 		assert.False(t, msg.acked)
 		assert.Empty(t, js.published)
 		assert.Equal(t, 2, session.reopened)
+	})
+
+	t.Run("a pdf that cannot be sealed is answered with its error, once", func(t *testing.T) {
+		for _, inputErr := range []*helpers.Error{
+			helpers.ErrNotBase64,
+			helpers.ErrInvalidPDF,
+			helpers.ErrEncryptedPDF,
+			helpers.ErrNoInfoDictionary,
+			helpers.ErrAlreadySigned,
+			helpers.ErrUnsupportedPDF,
+		} {
+			t.Run(inputErr.Title, func(t *testing.T) {
+				sealer, session := &fakeSealer{err: fmt.Errorf("%w: %w", inputErr, errors.New("detail"))}, &fakeSession{}
+				service := newService(sealer, session)
+				msg, js := newMsg(t), &fakePublisher{}
+
+				require.NoError(t, service.handle(t.Context(), js, msg))
+
+				assert.Equal(t, 1, sealer.calls, "no retry")
+				assert.Zero(t, session.reopened, "the session is fine")
+				assert.True(t, msg.acked)
+				assert.False(t, msg.naked)
+
+				require.Len(t, js.published, 1)
+				assert.Equal(t, "CACHE", js.published[0].Subject)
+				assert.Equal(t, "tx-1", js.published[0].Header.Get("Nats-Msg-Id"))
+
+				var got model.SealReply
+				require.NoError(t, json.Unmarshal(js.published[0].Data, &got))
+				assert.Equal(t, model.SealReply{TransactionID: "tx-1", Error: inputErr.Title, SealerBackend: "test_backend"}, got)
+			})
+		}
+	})
+
+	t.Run("error reply that cannot be published naks the message", func(t *testing.T) {
+		service := newService(&fakeSealer{err: helpers.ErrInvalidPDF}, &fakeSession{})
+		msg, js := newMsg(t), &fakePublisher{err: errors.New("nats down")}
+
+		require.Error(t, service.handle(t.Context(), js, msg))
+
+		assert.True(t, msg.naked)
+		assert.False(t, msg.acked)
 	})
 
 	t.Run("publish failure naks the message", func(t *testing.T) {

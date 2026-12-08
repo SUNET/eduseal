@@ -98,7 +98,7 @@ type PDFGetSignedReply struct {
 //
 //	@Summary		fetch sealed pdf
 //	@ID				pdf-fetch
-//	@Description	fetch a sealed pdf
+//	@Description	fetch a sealed pdf. A document that the sealer rejected gives 400 with the reason as the error title: not_base64, invalid_pdf, encrypted_pdf, no_info_dictionary, already_signed or unsupported_pdf.
 //	@Tags			EduSeal
 //	@Accept			json
 //	@Produce		json
@@ -121,6 +121,15 @@ func (c *Client) PDFGetSigned(ctx context.Context, req *PDFGetSignedRequest) (*P
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		c.log.Error(err, "failed to get signed document")
+		return nil, err
+	}
+
+	// The sealer rejected the document, so the caller gets the reason instead of polling for a seal that never comes.
+	if signedDoc.Error != "" {
+		err := helpers.NewError(signedDoc.Error)
+		span.SetStatus(codes.Error, err.Error())
+		c.log.Info("Document was rejected by the sealer", "transaction_id", req.TransactionID, "reason", signedDoc.Error)
+
 		return nil, err
 	}
 
