@@ -118,10 +118,13 @@ type Sealer struct {
 	QueueRetry Retry        `yaml:"queue_retry" default:"{\"max_retries\":10,\"retry_delay\":3}"`
 }
 
-// OTEL holds the opentelemetry configuration
+// OTEL holds the opentelemetry configuration.
+// Enabled is true unless the file says otherwise, so a deployment that already exports keeps doing so.
+// A disabled exporter needs no address and no timeout: nothing is recorded or sent.
 type OTEL struct {
-	Addr    string `yaml:"addr" validate:"required"`
-	Timeout int64  `yaml:"timeout" validate:"required"`
+	Enabled bool   `yaml:"enabled" default:"true"`
+	Addr    string `yaml:"addr" validate:"required_if=Enabled true"`
+	Timeout int64  `yaml:"timeout" validate:"required_if=Enabled true"`
 }
 
 // Queue holds the queue configuration

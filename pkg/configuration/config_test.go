@@ -113,6 +113,58 @@ func TestNew(t *testing.T) {
 		assert.Zero(t, cfg.Sealer.SealRetry.Delay())
 	})
 
+	t.Run("tracing and metric are enabled unless the file says otherwise", func(t *testing.T) {
+		writeConfig(t, commonYAML+sealerYAML)
+
+		cfg, err := New(Sealer, log)
+		require.NoError(t, err)
+
+		assert.True(t, cfg.Common.Tracing.Enabled)
+		assert.True(t, cfg.Common.Metric.Enabled)
+	})
+
+	t.Run("disabled tracing and metric need no address and no timeout", func(t *testing.T) {
+		disabled := strings.NewReplacer(
+			"  tracing:\n    addr: jaeger:4318\n    timeout: 5\n", "  tracing:\n    enabled: false\n",
+			"  metric:\n    addr: jaeger:4318\n    timeout: 5\n", "  metric:\n    enabled: false\n",
+		).Replace(commonYAML)
+		require.NotEqual(t, commonYAML, disabled)
+
+		writeConfig(t, disabled+sealerYAML+apigwYAML)
+
+		for _, service := range []string{Sealer, APIGW} {
+			cfg, err := New(service, log)
+			require.NoError(t, err, service)
+
+			assert.False(t, cfg.Common.Tracing.Enabled, service)
+			assert.False(t, cfg.Common.Metric.Enabled, service)
+		}
+	})
+
+	t.Run("enabled tracing and metric need an address and a timeout", func(t *testing.T) {
+		missing := strings.NewReplacer(
+			"  tracing:\n    addr: jaeger:4318\n    timeout: 5\n", "  tracing:\n    enabled: true\n",
+			"  metric:\n    addr: jaeger:4318\n    timeout: 5\n", "  metric:\n    enabled: false\n",
+		).Replace(commonYAML)
+
+		writeConfig(t, missing+sealerYAML)
+
+		_, err := New(Sealer, log)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Tracing.Addr")
+		assert.Contains(t, err.Error(), "Tracing.Timeout")
+		assert.NotContains(t, err.Error(), "Metric", "a disabled metric is not validated")
+	})
+
+	t.Run("the checked-in config.yaml loads for both services", func(t *testing.T) {
+		t.Setenv("EDUSEAL_CONFIG_YAML", "../../config.yaml")
+
+		for _, service := range []string{Sealer, APIGW} {
+			_, err := New(service, log)
+			assert.NoError(t, err, service)
+		}
+	})
+
 	t.Run("apigw does not need the sealer section", func(t *testing.T) {
 		writeConfig(t, commonYAML+apigwYAML)
 

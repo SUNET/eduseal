@@ -5,6 +5,7 @@ import (
 	"eduseal/pkg/helpers"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
+	"eduseal/pkg/trace"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,13 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	jaegerPropagator "go.opentelemetry.io/contrib/propagators/jaeger"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
 type fakeMsg struct {
@@ -86,13 +94,25 @@ func (s *fakeSession) Reopen() error { s.reopened++; return nil }
 func newService(sealer Sealer, session Session) *Service {
 	cfg := &model.Cfg{Sealer: model.Sealer{SealRetry: model.Retry{MaxRetries: 3, RetryDelay: 0.001}}}
 
+	// Tracing is off, as it is when common.tracing.enabled is false.
 	return &Service{
 		cfg:     cfg,
 		log:     logger.NewSimple("test"),
+		tracer:  trace.NewDisabled(logger.NewSimple("test")),
 		sealer:  sealer,
 		session: session,
 		backend: "test_backend",
 	}
+}
+
+// newRecordingTracer returns a tracer that keeps its spans, and sets the propagator that the services set.
+func newRecordingTracer() (*trace.Client, *tracetest.SpanRecorder) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+
+	otel.SetTextMapPropagator(jaegerPropagator.Jaeger{})
+
+	return &trace.Client{TP: provider, Tracer: provider.Tracer("test")}, recorder
 }
 
 func newMsg(t *testing.T) *fakeMsg {
@@ -238,6 +258,111 @@ func TestHandle(t *testing.T) {
 		assert.True(t, msg.naked)
 		assert.Zero(t, sealer.calls)
 		assert.Empty(t, js.published)
+	})
+}
+
+func TestHandleTracing(t *testing.T) {
+	spanContextOf := func(header nats.Header) oteltrace.SpanContext {
+		return oteltrace.SpanContextFromContext(trace.ExtractHeader(t.Context(), header))
+	}
+
+	t.Run("spans continue the trace of the request and the reply carries it on", func(t *testing.T) {
+		tracer, recorder := newRecordingTracer()
+
+		service := newService(&fakeSealer{failed: 2}, &fakeSession{})
+		service.tracer = tracer
+
+		// What apigw does: start a span and put its context in the header of the request.
+		parentCtx, parent := tracer.Start(t.Context(), "apigw")
+
+		msg, js := newMsg(t), &fakePublisher{}
+		trace.InjectHeader(parentCtx, msg.headers)
+
+		require.NoError(t, service.handle(t.Context(), js, msg))
+		parent.End()
+
+		var handle sdktrace.ReadOnlySpan
+
+		var seals []sdktrace.ReadOnlySpan
+
+		for _, span := range recorder.Ended() {
+			switch span.Name() {
+			case "sealer:handle":
+				handle = span
+			case "sealer:seal":
+				seals = append(seals, span)
+			}
+		}
+
+		require.NotNil(t, handle, "no span for the message")
+		assert.Equal(t, parent.SpanContext().TraceID(), handle.SpanContext().TraceID())
+		assert.Equal(t, parent.SpanContext().SpanID(), handle.Parent().SpanID(), "the span must be a child of the span of apigw")
+		assert.Contains(t, handle.Attributes(), attribute.String("transaction_id", "tx-1"))
+
+		// One span per attempt, so that the retries are visible: two failed and one succeeded.
+		require.Len(t, seals, 3)
+		assert.Equal(t, codes.Error, seals[0].Status().Code)
+		assert.Equal(t, codes.Error, seals[1].Status().Code)
+		assert.Equal(t, codes.Unset, seals[2].Status().Code)
+
+		for _, span := range seals {
+			assert.Equal(t, handle.SpanContext().SpanID(), span.Parent().SpanID())
+		}
+
+		// The reply is a child of the span of the sealer, so that apigw continues the same trace.
+		require.Len(t, js.published, 1)
+
+		reply := spanContextOf(js.published[0].Header)
+		assert.Equal(t, parent.SpanContext().TraceID(), reply.TraceID())
+		assert.Equal(t, handle.SpanContext().SpanID(), reply.SpanID())
+	})
+
+	t.Run("a rejected pdf marks the span", func(t *testing.T) {
+		tracer, recorder := newRecordingTracer()
+
+		service := newService(&fakeSealer{err: helpers.ErrAlreadySigned}, &fakeSession{})
+		service.tracer = tracer
+
+		require.NoError(t, service.handle(t.Context(), &fakePublisher{}, newMsg(t)))
+
+		for _, span := range recorder.Ended() {
+			if span.Name() == "sealer:handle" {
+				assert.Equal(t, codes.Error, span.Status().Code)
+				assert.Equal(t, "rejected: already_signed", span.Status().Description)
+
+				return
+			}
+		}
+
+		t.Fatal("no span for the message")
+	})
+
+	t.Run("with tracing off the trace of the request is not cut", func(t *testing.T) {
+		tracer, _ := newRecordingTracer()
+
+		parentCtx, parent := tracer.Start(t.Context(), "apigw")
+		defer parent.End()
+
+		service := newService(&fakeSealer{}, &fakeSession{})
+
+		msg, js := newMsg(t), &fakePublisher{}
+		trace.InjectHeader(parentCtx, msg.headers)
+
+		require.NoError(t, service.handle(t.Context(), js, msg))
+		require.Len(t, js.published, 1)
+
+		assert.Equal(t, parent.SpanContext().TraceID(), spanContextOf(js.published[0].Header).TraceID(),
+			"a sealer that does not export spans must still hand the trace on, or the trace of apigw ends there")
+	})
+
+	t.Run("a request without trace context starts no trace", func(t *testing.T) {
+		service := newService(&fakeSealer{}, &fakeSession{})
+		js := &fakePublisher{}
+
+		require.NoError(t, service.handle(t.Context(), js, newMsg(t)))
+		require.Len(t, js.published, 1)
+
+		assert.False(t, spanContextOf(js.published[0].Header).IsValid())
 	})
 }
 

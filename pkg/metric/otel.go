@@ -9,12 +9,14 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 )
 
-// Client is a wrapper for opentelemetry metric
+// Client is a wrapper for opentelemetry metric.
+// Provider is nil when metrics are disabled.
 type Client struct {
 	Provider *sdkmetric.MeterProvider
 	exporter *otlpmetricgrpc.Exporter
@@ -54,10 +56,17 @@ func (c *Client) newProvider(serviceName string) {
 	otel.SetMeterProvider(c.Provider)
 }
 
-// New return a new metric
+// New returns a meter that exports to common.metric, or one that records nothing when common.metric is disabled.
 func New(ctx context.Context, cfg *model.Cfg, serviceName string, log *logger.Log) (*Client, error) {
 	m := &Client{
 		log: log.New("metric"),
+	}
+
+	if !cfg.Common.Metric.Enabled {
+		m.Meter = noop.NewMeterProvider().Meter(serviceName)
+		m.log.Info("Metrics are disabled")
+
+		return m, nil
 	}
 
 	// Exporter

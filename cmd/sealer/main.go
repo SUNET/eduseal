@@ -7,6 +7,7 @@ import (
 	"eduseal/internal/sealer/seal"
 	"eduseal/pkg/configuration"
 	"eduseal/pkg/logger"
+	"eduseal/pkg/trace"
 	"os"
 	"os/signal"
 	"syscall"
@@ -37,6 +38,11 @@ func main() {
 		panic(err)
 	}
 
+	tracer, err := trace.New(ctx, cfg, serviceName, log)
+	if err != nil {
+		panic(err)
+	}
+
 	hsmClient, err := hsm.New(cfg, log)
 	services["hsm"] = hsmClient
 	if err != nil {
@@ -45,7 +51,7 @@ func main() {
 
 	sealClient := seal.New(cfg, hsmClient, log)
 
-	queueService, err := queue.New(ctx, cfg, sealClient, hsmClient, serviceName, log)
+	queueService, err := queue.New(ctx, cfg, sealClient, hsmClient, serviceName, tracer, log)
 	services["queue"] = queueService
 	if err != nil {
 		panic(err)
@@ -87,6 +93,11 @@ func main() {
 		if err := svc.Close(shutdownCtx); err != nil {
 			mainLog.Error(err, "Service close", "service", name)
 		}
+	}
+
+	// Last, so that the spans of the final seal are exported.
+	if err := tracer.Shutdown(shutdownCtx); err != nil {
+		mainLog.Error(err, "Tracer shutdown")
 	}
 
 	mainLog.Info("Stopped")

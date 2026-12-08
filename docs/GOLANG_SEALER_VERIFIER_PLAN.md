@@ -18,7 +18,7 @@ Not done:
 - `metadata.field_name` is gone from the config: `pdfsign` names the field `Signature 1`, the Python sealer wrote `Signature1`.
 - Not tested with NATS TLS, authentication or a cluster.
 - The committed `developer_tools/pki` files still have the old root CA, which Go rejects. They must be regenerated with `create_pki.sh`.
-- `config.yaml` has no `common.metric` section and no `common.tracing.timeout`, so apigw configuration validation fails with it as it stands.
+- Tracing and metrics are off in a deployment that sets `common.tracing.enabled: false` or `common.metric.enabled: false`. Both default to `true`, so a configuration that already exports keeps doing so. A disabled block needs no address and no timeout.
 
 ## 0. Layout
 
@@ -146,7 +146,8 @@ Implemented so far: a simpler form of (a). `NONE` when the signature covers the 
 - Deploy: `validator_1` and `validator_2` in `docker-compose.yaml`, `docker/validator/`, `DOCKER_TAG_VALIDATOR` and the `docker-*-validator` Makefile targets, and the validator TLS material in `developer_tools/create_pki.sh`.
 - Python: all of `src/`, `requirements.in`, `requirements.txt`, `docker/python_base`, the Python sealer Dockerfiles and the Python targets in the Makefile. The two fixture PDFs moved to `internal/apigw/verifier/testdata`.
 - Protobuf: `proto/` and `internal/gen/`. The sealer messages and the health reply are plain structs in `pkg/model`.
-- OpenTelemetry: the trace and metric exporters use OTLP over HTTP, so `common.tracing.addr` and `common.metric.addr` must point at the collector's HTTP port (4318).
+- OpenTelemetry: the trace and metric exporters use OTLP over gRPC, so `common.tracing.addr` and `common.metric.addr` must point at the collector's gRPC port (4317). Each block has `enabled`; when it is `false` the address and the timeout are not validated, no spans or metrics are recorded, and nothing is sent.
+- Tracing in the sealer: apigw puts its trace context in the headers of the `SEAL` message (`uber-trace-id`, the Jaeger propagator). The sealer starts `sealer:handle` as a child of it, with one `sealer:seal` span per attempt, and puts its own context in the `CACHE` reply, where apigw continues the same trace in `queue:cache:handle`. A sealer with tracing disabled still hands the context on, so the trace of apigw is not cut. The sealer has no metrics.
 - The generated Swagger docs now describe `apiv1.ValidateReply`.
 
 ## 5. Testing
@@ -173,7 +174,7 @@ Not done:
 
 1. Sealer: the Python sealer is deleted. Go sealers use the same durable `sealer` consumer, so a rolling deploy of replicas works.
 2. Verifier: apigw uses the in-process verifier and the gRPC and Python validators are deleted, so there is no runtime fallback. Before this branch is released, run the differential suite (section 5) or accept that the verdicts have only been compared on the two fixtures. Revert the branch to go back.
-3. Deployed configuration needs the new `sealer` section, `common.queue` for the sealer, and the OTLP HTTP port for tracing and metrics.
+3. Deployed configuration needs the new `sealer` section, `common.queue` for the sealer, and, unless `common.tracing.enabled` is `false`, the OTLP gRPC address and timeout for tracing.
 
 ## Open decisions
 

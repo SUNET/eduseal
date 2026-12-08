@@ -4,10 +4,12 @@ import (
 	"context"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
+	"eduseal/pkg/trace"
 	"encoding/json"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/codes"
 )
 
 type cacheQueue struct {
@@ -73,9 +75,14 @@ func (q *cacheQueue) handle(ctx context.Context, msg jetstream.Msg) {
 
 	q.log.Info("Received message", "subject", msg.Subject(), "transaction_id", msg.Headers().Get("Nats-Msg-Id"))
 
+	// The reply carries the trace context of the sealer, so the whole request shows up as one trace.
+	ctx, span := q.service.tp.Start(trace.ExtractHeader(ctx, msg.Headers()), "queue:cache:handle")
+	defer span.End()
+
 	reply := &model.SealReply{}
 	if err := json.Unmarshal(msg.Data(), reply); err != nil {
 		q.log.Error(err, "Failed to unmarshal")
+		span.SetStatus(codes.Error, "malformed seal reply")
 		q.nak(msg)
 
 		return
@@ -89,6 +96,8 @@ func (q *cacheQueue) handle(ctx context.Context, msg jetstream.Msg) {
 		Error:         reply.Error,
 	}); err != nil {
 		q.log.Error(err, "Failed to cache signed document")
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to cache the document")
 		q.nak(msg)
 
 		return

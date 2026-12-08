@@ -4,9 +4,13 @@ common:
     uri: mongodb://mongo:27017
     disable: true
   production: false
+  # OTLP over gRPC. Jaeger takes traces on 4317 and does not take metrics.
   tracing:
-    addr: jaeger:4318
-    type: jaeger
+    enabled: true
+    addr: jaeger:4317
+    timeout: 5
+  metric:
+    enabled: false
   queue:
     username: eduseal
     password: test-password

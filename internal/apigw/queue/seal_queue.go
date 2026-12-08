@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"eduseal/pkg/logger"
+	"eduseal/pkg/trace"
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
@@ -42,12 +43,16 @@ func (q *sealQueue) Publish(ctx context.Context, payload []byte, transactionID s
 
 	var lastErr error
 
+	// The sealer continues the trace from this span.
+	header := nats.Header{"Nats-Msg-Id": {transactionID}}
+	trace.InjectHeader(ctx, header)
+
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		publishCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 
 		ack, err := q.service.js.PublishMsg(publishCtx, &nats.Msg{
 			Subject: "SEAL",
-			Header:  nats.Header{"Nats-Msg-Id": {transactionID}},
+			Header:  header,
 			Data:    payload,
 		})
 

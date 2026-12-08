@@ -7,6 +7,7 @@ import (
 	"eduseal/pkg/helpers"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
+	"eduseal/pkg/trace"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // Sealer seals one document.
@@ -39,6 +42,7 @@ const defaultHeartbeat = 250 * time.Millisecond
 type Service struct {
 	cfg      *model.Cfg
 	log      *logger.Log
+	tracer   *trace.Client
 	sealer   Sealer
 	session  Session
 	backend  string
@@ -56,10 +60,12 @@ type Service struct {
 }
 
 // New connects to NATS and makes sure the streams and the consumer exist. backend is reported in every reply.
-func New(ctx context.Context, cfg *model.Cfg, sealer Sealer, session Session, backend string, log *logger.Log) (*Service, error) {
+// A trace that apigw started continues in the spans of tracer, and the reply carries it back.
+func New(ctx context.Context, cfg *model.Cfg, sealer Sealer, session Session, backend string, tracer *trace.Client, log *logger.Log) (*Service, error) {
 	s := &Service{
 		cfg:     cfg,
 		log:     log.New("queue"),
+		tracer:  tracer,
 		sealer:  sealer,
 		session: session,
 		backend: backend,
@@ -226,15 +232,23 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 
 	defer s.keepAlive(msg, msgID)()
 
+	// The span is a child of the span that apigw published from, when the message carries one.
+	ctx, span := s.tracer.Start(trace.ExtractHeader(ctx, msg.Headers()), "sealer:handle")
+	defer span.End()
+
 	var req model.SealRequest
 	if err := json.Unmarshal(msg.Data(), &req); err != nil {
 		s.log.Error(err, "dropping malformed seal request", "msg_id", msgID)
+		span.SetStatus(codes.Error, "malformed seal request")
+
 		return msg.Term()
 	}
 
 	if msgID == "" {
 		msgID = req.TransactionID
 	}
+
+	span.SetAttributes(attribute.String("transaction_id", req.TransactionID), attribute.String("sealer_backend", s.backend))
 
 	retry := s.cfg.Sealer.SealRetry
 
@@ -246,7 +260,7 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 	for attempt := 1; attempt <= retry.MaxRetries; attempt++ {
 		s.log.Info("Seal attempt", "attempt", attempt, "max_retries", retry.MaxRetries, "msg_id", msgID)
 
-		sealed, sealErr = s.sealer.Seal(req.TransactionID, req.Data)
+		sealed, sealErr = s.sealAttempt(ctx, attempt, req)
 		if sealErr == nil {
 			break
 		}
@@ -275,8 +289,12 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 	case inputErr != nil:
 		s.log.Info("Rejecting pdf", "reason", inputErr.Title, "msg_id", msgID)
 		reply.Error = inputErr.Title
+		span.SetStatus(codes.Error, "rejected: "+inputErr.Title)
 	default:
 		s.log.Error(sealErr, "all seal attempts failed, nacking", "msg_id", msgID)
+		span.RecordError(sealErr)
+		span.SetStatus(codes.Error, "all seal attempts failed")
+
 		return msg.NakWithDelay(retry.Delay())
 	}
 
@@ -288,9 +306,12 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
+	replyHeader := nats.Header{"Nats-Msg-Id": {msgID}}
+	trace.InjectHeader(ctx, replyHeader)
+
 	_, err = js.PublishMsg(publishCtx, &nats.Msg{
 		Subject: "CACHE",
-		Header:  nats.Header{"Nats-Msg-Id": {msgID}},
+		Header:  replyHeader,
 		Data:    payload,
 	})
 	if err == nil {
@@ -299,8 +320,27 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 
 	if err != nil {
 		s.log.Error(err, "failed to publish or ack sealed result", "msg_id", msgID)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to publish or ack the result")
+
 		return errors.Join(err, msg.NakWithDelay(retry.Delay()))
 	}
 
 	return nil
+}
+
+// sealAttempt makes one attempt to seal req, in a span of its own so that retries show up in the trace.
+func (s *Service) sealAttempt(ctx context.Context, attempt int, req model.SealRequest) (string, error) {
+	_, span := s.tracer.Start(ctx, "sealer:seal")
+	defer span.End()
+
+	span.SetAttributes(attribute.Int("attempt", attempt))
+
+	sealed, err := s.sealer.Seal(req.TransactionID, req.Data)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+
+	return sealed, err
 }
