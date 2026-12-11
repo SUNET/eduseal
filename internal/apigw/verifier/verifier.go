@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -270,12 +271,45 @@ func coverageOf(signature pdf.Value, raw []byte) string {
 
 	switch {
 	case end == size:
+		// Reaching the end of the file is not enough: the only unsigned bytes may be the signature value itself.
+		if !isContentsGap(raw[firstLen:secondStart], signature.Key("Contents").RawString()) {
+			return CoverageUnclear
+		}
+
 		return CoverageEntireFile
 	case bytes.HasSuffix(bytes.TrimRight(raw[:end], " \t\r\n"), []byte("%%EOF")):
 		return CoverageEntireRevision
 	default:
 		return CoverageContiguousBlockFromStart
 	}
+}
+
+// isContentsGap reports whether gap, the bytes between the two signed ranges, is exactly the hexadecimal string of
+// /Contents: a "<", the hexadecimal digits of contents (white space allowed between them) and a ">". The signature
+// hashes only the two ranges, so any other byte in the gap can change without the signature noticing.
+func isContentsGap(gap []byte, contents string) bool {
+	if len(gap) < 2 || gap[0] != '<' || gap[len(gap)-1] != '>' {
+		return false
+	}
+
+	digits := make([]byte, 0, len(gap))
+
+	for _, c := range gap[1 : len(gap)-1] {
+		switch c {
+		case ' ', '\t', '\r', '\n', '\f', 0:
+		default:
+			digits = append(digits, c)
+		}
+	}
+
+	decoded := make([]byte, hex.DecodedLen(len(digits)))
+
+	n, err := hex.Decode(decoded, digits)
+	if err != nil {
+		return false
+	}
+
+	return bytes.Equal(decoded[:n], []byte(contents))
 }
 
 // infoReference finds /Info in a trailer or xref stream dictionary. pdfsign omits /Info from the

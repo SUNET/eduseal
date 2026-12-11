@@ -1,6 +1,7 @@
 package verifier
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -13,12 +14,17 @@ import (
 	"eduseal/pkg/model"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/digitorus/pdf"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -182,6 +188,95 @@ func TestVerify(t *testing.T) {
 		_, err := client.Verify(ctx, readBase64(t, "testdata/untampered.pdf"))
 		assert.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+var byteRangePattern = regexp.MustCompile(`/ByteRange\s*\[\s*0\s+(\d+)\s+(\d+)\s+(\d+)\s*\]`)
+
+func TestCoverageOf(t *testing.T) {
+	key, cert := newRootCA(t, "eduseal coverage root")
+
+	sealed, err := base64.StdEncoding.DecodeString(sealWith(t, key, cert, "tx-coverage"))
+	require.NoError(t, err)
+
+	loc := byteRangePattern.FindSubmatchIndex(sealed)
+	require.NotNil(t, loc, "the sealed pdf must hold a ByteRange")
+
+	number := func(group int) int {
+		value, err := strconv.Atoi(string(sealed[loc[2*group]:loc[2*group+1]]))
+		require.NoError(t, err)
+
+		return value
+	}
+
+	firstLen, secondStart, secondLen := number(1), number(2), number(3)
+
+	// withByteRange rewrites the ByteRange in place, padded with spaces to the same length, so every other offset stays.
+	withByteRange := func(t *testing.T, first, start, length int) []byte {
+		t.Helper()
+
+		replacement := fmt.Sprintf("/ByteRange [0 %d %d %d]", first, start, length)
+		require.LessOrEqual(t, len(replacement), loc[1]-loc[0])
+
+		replacement += strings.Repeat(" ", loc[1]-loc[0]-len(replacement))
+
+		out := bytes.Clone(sealed)
+		copy(out[loc[0]:loc[1]], replacement)
+
+		return out
+	}
+
+	coverage := func(t *testing.T, raw []byte) string {
+		t.Helper()
+
+		reader, err := pdf.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		require.NoError(t, err)
+
+		signature, ok := firstSignature(reader.Trailer().Key("Root"))
+		require.True(t, ok)
+
+		return coverageOf(signature, raw)
+	}
+
+	t.Run("the gap is the contents string", func(t *testing.T) {
+		assert.Equal(t, CoverageEntireFile, coverage(t, sealed))
+	})
+
+	t.Run("bytes before the contents string are not signed", func(t *testing.T) {
+		raw := withByteRange(t, firstLen-10, secondStart, secondLen)
+		assert.Equal(t, CoverageUnclear, coverage(t, raw))
+	})
+
+	t.Run("bytes after the contents string are not signed", func(t *testing.T) {
+		raw := withByteRange(t, firstLen, secondStart+1, secondLen-1)
+		assert.Equal(t, CoverageUnclear, coverage(t, raw))
+	})
+}
+
+func TestIsContentsGap(t *testing.T) {
+	contents := "\x01\xab\xcd\x00"
+
+	cases := map[string]struct {
+		gap  string
+		want bool
+	}{
+		"exact":                  {gap: "<01abcd00>", want: true},
+		"upper case digits":      {gap: "<01ABCD00>", want: true},
+		"white space in digits":  {gap: "<01ab\r\n cd 00>", want: true},
+		"different digits":       {gap: "<01abcd01>", want: false},
+		"shorter digits":         {gap: "<01abcd>", want: false},
+		"no opening delimiter":   {gap: "01abcd00>", want: false},
+		"no closing delimiter":   {gap: "<01abcd00", want: false},
+		"byte before delimiters": {gap: " <01abcd00>", want: false},
+		"byte after delimiters":  {gap: "<01abcd00> ", want: false},
+		"not hexadecimal":        {gap: "<01abcdzz>", want: false},
+		"empty":                  {gap: "", want: false},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isContentsGap([]byte(tc.gap), contents))
+		})
+	}
 }
 
 func TestVerifySealedByGo(t *testing.T) {
