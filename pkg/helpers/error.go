@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -10,6 +11,48 @@ import (
 )
 
 var (
+	// ErrEncryptedPDF is returned when the input pdf is encrypted
+	ErrEncryptedPDF = NewError("encrypted_pdf")
+	// ErrInvalidPDF is returned when the input is not a readable pdf
+	ErrInvalidPDF = NewError("invalid_pdf")
+	// ErrNotBase64 is returned when the input is not base64 encoded
+	ErrNotBase64 = NewError("not_base64")
+	// ErrNoInfoDictionary is returned when the pdf has no document information dictionary
+	ErrNoInfoDictionary = NewError("no_info_dictionary")
+	// ErrAlreadySigned is returned when the input pdf already holds a signature
+	ErrAlreadySigned = NewError("already_signed")
+	// ErrUnsupportedPDF is returned when the pdf holds content that the sealer cannot update safely
+	ErrUnsupportedPDF = NewError("unsupported_pdf")
+	// ErrSealFailed is returned when signing a pdf fails
+	ErrSealFailed = NewError("seal_failed")
+
+	// ErrNoRootCertificates is returned when no trust root can be loaded
+	ErrNoRootCertificates = NewError("no_root_certificates")
+	// ErrInvalidCertificate is returned when a file is neither a PEM nor a DER certificate
+	ErrInvalidCertificate = NewError("invalid_certificate")
+	// ErrInvalidRootCA is returned when a root CA file holds no certificate
+	ErrInvalidRootCA = NewError("invalid_root_ca")
+	// ErrNoCertificateLoaded is returned when a certificate reloader has no certificate
+	ErrNoCertificateLoaded = NewError("no_certificate_loaded")
+
+	// ErrConfigIsFolder is returned when the config path is a folder
+	ErrConfigIsFolder = NewError("config_is_folder")
+	// ErrUnknownService is returned when a configuration is requested for an unknown service
+	ErrUnknownService = NewError("unknown_service")
+	// ErrUnsupportedKVType is returned for an unknown kv backend
+	ErrUnsupportedKVType = NewError("unsupported_kv_type")
+
+	// ErrPKCS11ModulePath is returned when the pkcs11 module path is not absolute
+	ErrPKCS11ModulePath = NewError("pkcs11_module_path_not_absolute")
+	// ErrPKCS11NotFound is returned when the pkcs11 slot or token is missing
+	ErrPKCS11NotFound = NewError("pkcs11_slot_or_token_not_found")
+	// ErrPKCS11NotOpen is returned when the pkcs11 session is closed
+	ErrPKCS11NotOpen = NewError("pkcs11_session_not_open")
+	// ErrPKCS11Unsupported is returned for an unsupported key type, hash or mode
+	ErrPKCS11Unsupported = NewError("pkcs11_unsupported")
+	// ErrPKCS11BadSignature is returned when the token returns a malformed signature
+	ErrPKCS11BadSignature = NewError("pkcs11_bad_signature")
+
 	// ErrDocumentIsRevoked is returned when a document is revoked
 	ErrDocumentIsRevoked = NewError("document_is_revoked")
 	// ErrNoTransactionID is returned when transactionID is not present
@@ -25,9 +68,30 @@ var (
 	ErrEmptyPDF = NewError("empty_pdf")
 )
 
+// inputErrors are the errors that mean the pdf itself cannot be sealed, so a retry cannot help.
+var inputErrors = []*Error{
+	ErrNotBase64,
+	ErrInvalidPDF,
+	ErrEncryptedPDF,
+	ErrNoInfoDictionary,
+	ErrAlreadySigned,
+	ErrUnsupportedPDF,
+}
+
+// InputError returns the input error that err wraps, or nil when the cause is not the pdf itself.
+func InputError(err error) *Error {
+	for _, inputErr := range inputErrors {
+		if errors.Is(err, inputErr) {
+			return inputErr
+		}
+	}
+
+	return nil
+}
+
 type Error struct {
-	Title   string      `json:"title" `
-	Details interface{} `json:"details" xml:"details"`
+	Title   string `json:"title" `
+	Details any    `json:"details" xml:"details"`
 }
 
 func (e *Error) Error() string {

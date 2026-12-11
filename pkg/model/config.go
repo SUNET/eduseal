@@ -1,5 +1,7 @@
 package model
 
+import "time"
+
 // APIServer holds the api server configuration
 type APIServer struct {
 	Addr       string            `yaml:"addr" validate:"required"`
@@ -45,26 +47,29 @@ type Log struct {
 
 // Common holds the common configuration
 type Common struct {
-	HTTPProxy            string   `yaml:"http_proxy"`
-	Production           bool     `yaml:"production"`
-	Log                  Log      `yaml:"log"`
-	Mongo                Mongo    `yaml:"mongo" validate:"required"`
-	Tracing              OTEL     `yaml:"tracing" validate:"required"`
-	Metric               OTEL     `yaml:"metric" validate:"required"`
-	ValidatorNodes       []string `yaml:"validator_nodes" validate:"omitempty"`
-	ValidatorServiceName string   `yaml:"validator_service_name" validate:"omitempty"`
-	RootCAPath           string   `yaml:"root_ca_path"`
-	KV                   KV       `yaml:"kv" validate:"required"`
-	Queue                Queue    `yaml:"queue" validate:"required"`
+	HTTPProxy  string `yaml:"http_proxy"`
+	Production bool   `yaml:"production"`
+	Log        Log    `yaml:"log"`
+	Mongo      Mongo  `yaml:"mongo" validate:"required"`
+	Tracing    OTEL   `yaml:"tracing" validate:"required"`
+	Metric     OTEL   `yaml:"metric" validate:"required"`
+	KV         KV     `yaml:"kv" validate:"required"`
+	Queue      Queue  `yaml:"queue" validate:"required"`
 }
 
 // KV holds the key/value store configuration.
 // Type selects the backend: "valkey" (default) or "redict".
 type KV struct {
-	Type     string   `yaml:"type" validate:"omitempty,oneof=valkey redict"`
+	Type     string   `yaml:"type" validate:"omitempty,oneof=valkey redict" default:"valkey"`
 	Nodes    []string `yaml:"nodes" validate:"required"`
 	Password string   `yaml:"password"`
 	TLS      TLS      `yaml:"tls" validate:"omitempty"`
+}
+
+// Verifier holds the in-process PDF verifier configuration
+type Verifier struct {
+	ValidationCertificatesPath string `yaml:"validation_certificates_path" default:"/validation_roots"`
+	MaxConcurrent              int    `yaml:"max_concurrent" validate:"min=1" default:"8"`
 }
 
 // APIGW holds the datastore configuration
@@ -72,30 +77,69 @@ type APIGW struct {
 	APIServer  APIServer `yaml:"api_server" validate:"required"`
 	JWTAuth    JWTAuth   `yaml:"jwt_auth" validate:"required"`
 	ClientCert TLS       `yaml:"client_cert" validate:"required"`
+	Verifier   Verifier  `yaml:"verifier" validate:"required"`
+}
+
+// PKCS11 selects the token, key and certificate used for sealing.
+// The token is chosen by Slot if set, otherwise by Label.
+type PKCS11 struct {
+	Module    string `yaml:"module" validate:"required"`
+	Pin       string `yaml:"pin" validate:"required"`
+	Label     string `yaml:"label" validate:"required_without=Slot"`
+	Slot      *int   `yaml:"slot"`
+	KeyLabel  string `yaml:"key_label" validate:"required"`
+	CertLabel string `yaml:"cert_label" validate:"required"`
+}
+
+// SealMetadata is written into the signature dictionary.
+type SealMetadata struct {
+	Location    string `yaml:"location"`
+	Reason      string `yaml:"reason"`
+	Name        string `yaml:"name"`
+	ContactInfo string `yaml:"contact_info"`
+}
+
+// Retry configures an attempt loop. RetryDelay is in seconds.
+type Retry struct {
+	MaxRetries int     `yaml:"max_retries" json:"max_retries" validate:"min=1"`
+	RetryDelay float64 `yaml:"retry_delay" json:"retry_delay" validate:"min=0"`
+}
+
+// Delay returns RetryDelay as a duration.
+func (r Retry) Delay() time.Duration {
+	return time.Duration(r.RetryDelay * float64(time.Second))
 }
 
 // Sealer holds the sealer configuration
-//type Sealer struct {
-//	GRPCServer GRPCServer `yaml:"grpc_server" validate:"required"`
-//}
+type Sealer struct {
+	PKCS11     PKCS11       `yaml:"pkcs11" validate:"required"`
+	Metadata   SealMetadata `yaml:"metadata"`
+	SealRetry  Retry        `yaml:"seal_retry" default:"{\"max_retries\":3,\"retry_delay\":2}"`
+	QueueRetry Retry        `yaml:"queue_retry" default:"{\"max_retries\":10,\"retry_delay\":3}"`
+}
 
-// OTEL holds the opentelemetry configuration
+// OTEL holds the opentelemetry configuration.
+// Enabled is true unless the file says otherwise, so a deployment that already exports keeps doing so.
+// A disabled exporter needs no address and no timeout: nothing is recorded or sent.
 type OTEL struct {
-	Addr    string `yaml:"addr" validate:"required"`
-	Timeout int64  `yaml:"timeout" validate:"required"`
+	Enabled bool   `yaml:"enabled" default:"true"`
+	Addr    string `yaml:"addr" validate:"required_if=Enabled true"`
+	Timeout int64  `yaml:"timeout" validate:"required_if=Enabled true"`
 }
 
 // Queue holds the queue configuration
 type Queue struct {
-	Username		string		`yaml:"username" validate:"required"`
-	Password		string		`yaml:"password" validate:"required"`
-	Addr			[]string	`yaml:"addr" validate:"required"`
-	TLS				TLS			`yaml:"tls" validate:"omitempty"`
-	StreamReplicas	int			`yaml:"stream_replicas"`
+	Username       string   `yaml:"username" validate:"required"`
+	Password       string   `yaml:"password" validate:"required"`
+	Addr           []string `yaml:"addr" validate:"required"`
+	TLS            TLS      `yaml:"tls" validate:"omitempty"`
+	StreamReplicas int      `yaml:"stream_replicas" default:"3"`
 }
 
-// Cfg is the main configuration structure for this application
+// Cfg is the main configuration structure for this application.
+// A service validates Common and its own section only.
 type Cfg struct {
 	Common Common `yaml:"common"`
-	APIGW  APIGW  `yaml:"apigw" validate:"omitempty"`
+	APIGW  APIGW  `yaml:"apigw" validate:"-"`
+	Sealer Sealer `yaml:"sealer" validate:"-"`
 }

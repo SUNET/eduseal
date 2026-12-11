@@ -6,8 +6,7 @@ participant Loadbalancer as lb
 
 ladok -> lb: POST /api/v1/pdf/validate
 lb -> car: 
-car -> validator: gRPC
-validator -> car: json body response
-car -> ladok: response
+car -> car: verify PDF in process
+car -> ladok: json body response
 
 @enduml

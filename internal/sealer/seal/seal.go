@@ -1,0 +1,220 @@
+// Package seal signs PDF documents.
+package seal
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/x509"
+	"eduseal/pkg/helpers"
+	"eduseal/pkg/logger"
+	"eduseal/pkg/model"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"iter"
+	"time"
+
+	"github.com/digitorus/pdf"
+	"github.com/digitorus/pdfsign"
+	"github.com/digitorus/pdfsign/revocation"
+)
+
+const slowSealLimit = 4 * time.Second
+
+// SignerProvider returns the current signing key and certificate. It may return a new key after a session restart.
+type SignerProvider interface {
+	Signer() (crypto.Signer, *x509.Certificate, error)
+}
+
+// Client seals PDF documents.
+type Client struct {
+	meta     model.SealMetadata
+	provider SignerProvider
+	log      *logger.Log
+}
+
+// New creates a seal client that signs with the keys of provider.
+func New(cfg *model.Cfg, provider SignerProvider, log *logger.Log) *Client {
+	return &Client{
+		meta:     cfg.Sealer.Metadata,
+		provider: provider,
+		log:      log.New("seal"),
+	}
+}
+
+// Seal signs a URL-safe base64 encoded PDF and returns the sealed PDF as standard base64.
+func (c *Client) Seal(transactionID, data string) (string, error) {
+	start := time.Now()
+
+	signer, cert, err := c.provider.Signer()
+	if err != nil {
+		return "", fmt.Errorf("pkcs11 signer: %w", err)
+	}
+
+	pdfBytes, err := base64.URLEncoding.DecodeString(data)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrNotBase64, err)
+	}
+
+	doc, err := pdfsign.Open(bytes.NewReader(pdfBytes), int64(len(pdfBytes)))
+	if errors.Is(err, pdf.ErrInvalidPassword) {
+		return "", helpers.ErrEncryptedPDF
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrInvalidPDF, err)
+	}
+
+	reader := doc.Reader()
+
+	if reader.IsEncrypted() || !reader.Trailer().Key("Encrypt").IsNull() {
+		return "", helpers.ErrEncryptedPDF
+	}
+
+	if reader.Trailer().Key("Info").GetPtr().GetID() == 0 {
+		return "", helpers.ErrNoInfoDictionary
+	}
+
+	// A second signature leaves the first one without full coverage, so no seal on the file would validate.
+	signed, err := hasSignature(doc)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrInvalidPDF, err)
+	}
+
+	if signed {
+		return "", helpers.ErrAlreadySigned
+	}
+
+	inUse := inUseObjects(reader)
+
+	// SetInfo writes /Keywords in the same revision as the signature, so the signature covers it.
+	if err := doc.SetInfo("Keywords", "transaction_id:"+transactionID); err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrSealFailed, err)
+	}
+
+	doc.Sign(signer, cert).
+		SignerName(c.meta.Name).
+		Location(c.meta.Location).
+		Reason(c.meta.Reason).
+		Contact(c.meta.ContactInfo).
+		RevocationFunction(skipRevocation)
+
+	var sealed bytes.Buffer
+
+	if _, err := doc.Write(&sealed); err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrSealFailed, err)
+	}
+
+	// The seal is an incremental update, so the output must start with the input. This holds for every
+	// input with the pinned pdfsign. The check stays as a guard: a library that changes the original bytes
+	// would otherwise return a document without a valid seal, and no error.
+	if !bytes.HasPrefix(sealed.Bytes(), pdfBytes) {
+		return "", fmt.Errorf("%w: the seal changed the original bytes", helpers.ErrUnsupportedPDF)
+	}
+
+	if err := checkSealed(inUse, sealed.Bytes(), transactionID); err != nil {
+		return "", fmt.Errorf("%w: %w", helpers.ErrUnsupportedPDF, err)
+	}
+
+	if elapsed := time.Since(start); elapsed > slowSealLimit {
+		c.log.Error(nil, "sealing was slow", "transaction_id", transactionID, "seconds", elapsed.Seconds())
+	}
+
+	return base64.StdEncoding.EncodeToString(sealed.Bytes()), nil
+}
+
+// inUseObjects returns, by object number, the reference of every object that the cross-reference data of
+// the document marks as in use. The entry of a free object is the zero reference.
+func inUseObjects(reader *pdf.Reader) []pdf.Ptr {
+	xref := reader.Xref()
+	objects := make([]pdf.Ptr, len(xref))
+
+	for id := 1; id < len(xref); id++ {
+		if ptr := xref[id].Ptr(); ptr.GetID() == uint32(id) {
+			objects[id] = ptr
+		}
+	}
+
+	return objects
+}
+
+// checkSealed reads the sealed pdf the way any reader of the file does, from the last trailer, and returns an
+// error when the seal cannot be found there. pdfsign reports success for some inputs it cannot update, for
+// example when it fails to rewrite their trailer: the output then has a signature that nothing points at, or
+// objects of earlier revisions that no cross-reference table reaches.
+//
+// The signature itself is not verified here. This only checks that the document is what a verifier will see.
+func checkSealed(inUse []pdf.Ptr, sealed []byte, transactionID string) error {
+	doc, err := pdfsign.Open(bytes.NewReader(sealed), int64(len(sealed)))
+	if err != nil {
+		return fmt.Errorf("the sealed pdf cannot be read: %w", err)
+	}
+
+	reader := doc.Reader()
+	xref := reader.Xref()
+
+	// Every object of the original must still be in use with the same generation. A trailer that does not chain
+	// to the previous cross-reference section, or an update that lost the generation of an object, fails here.
+	for id, old := range inUse {
+		if old.GetID() == 0 {
+			continue
+		}
+
+		if id >= len(xref) || xref[id].Ptr() != old {
+			return fmt.Errorf("object %d %d of the original cannot be reached in the sealed pdf", old.GetID(), old.GetGen())
+		}
+	}
+
+	want := "transaction_id:" + transactionID
+	if got := reader.Trailer().Key("Info").Key("Keywords").Text(); got != want {
+		return fmt.Errorf("the keywords of the sealed pdf are %q, not %q", got, want)
+	}
+
+	signatures := 0
+
+	for signature, err := range doc.Signatures() {
+		if err != nil {
+			return fmt.Errorf("the signatures of the sealed pdf cannot be read: %w", err)
+		}
+
+		signatures++
+
+		byteRange := signature.ByteRange()
+		if len(byteRange) != 4 || byteRange[0] != 0 || byteRange[1] > byteRange[2] || byteRange[2]+byteRange[3] != int64(len(sealed)) {
+			return fmt.Errorf("the signature does not cover the whole file, its byte range is %v", byteRange)
+		}
+
+		// A signature value is a DER sequence. A placeholder that was never filled in is all zeros.
+		if value := signature.Contents(); len(value) == 0 || value[0] != 0x30 {
+			return errors.New("the signature of the sealed pdf holds no signature value")
+		}
+	}
+
+	if signatures != 1 {
+		return fmt.Errorf("the sealed pdf has %d signatures that a reader can reach, not 1", signatures)
+	}
+
+	return nil
+}
+
+// hasSignature reports whether the document already holds a signature.
+func hasSignature(doc *pdfsign.Document) (bool, error) {
+	next, stop := iter.Pull2(doc.Signatures())
+	defer stop()
+
+	signature, err, ok := next()
+	if !ok {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return signature != nil, nil
+}
+
+// skipRevocation embeds no OCSP or CRL data, so sealing makes no network calls.
+func skipRevocation(_, _ *x509.Certificate, _ *revocation.InfoArchival) error {
+	return nil
+}

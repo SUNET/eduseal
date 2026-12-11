@@ -3,17 +3,11 @@ pki/*
 !pki/create_pki.sh
 redis-data/
 .idea/
-.venv
 developer_tools/pki/*
 docker/sealer/softhsm/*.der
 docker/sealer/softhsm/*.crt
 config.yaml
 client.cert
-
-# Python
-__pycache__/
-*.pyc
-*.pyo
 client.key
 # Coverage
 coverage.xml

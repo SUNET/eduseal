@@ -2,7 +2,7 @@
 
 ## Overview
 
-All services (**apigw**, **sealer_lunahsm**, **sealer_softhsm**, **validator**, **queue**) are released together under a single shared version tag. Targets come from `.central/common.mk` (synced with `central-sync.sh`).
+All services (**apigw**, **sealer_lunahsm**, **sealer_softhsm**, **queue**) are released together under a single shared version tag. Targets come from `.central/common.mk` (synced with `central-sync.sh`).
 
 ### Tag format
 
@@ -54,7 +54,6 @@ make docker-build docker-push VERSION=vX.Y.Z
 | `apigw`           | `docker/apigw/Dockerfile`           |
 | `sealer_lunahsm`  | `docker/sealer/lunahsm/Dockerfile`  |
 | `sealer_softhsm`  | `docker/sealer/softhsm/Dockerfile`  |
-| `validator`       | `docker/validator/Dockerfile`       |
 | `queue`           | `docker/queue/Dockerfile`           |
 
 Each is pushed to `docker.sunet.se/eduseal/<image>` as `:vX.Y.Z` and `:dev`; `make release-prod` adds `:latest`.

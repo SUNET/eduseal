@@ -11,8 +11,7 @@
 	"customizations": {
 		"vscode": {
 			"settings": {
-				"cSpell.language": "en-GB,en,sv",
-				"python.defaultInterpreterPath": ".venv/bin/python"
+				"cSpell.language": "en-GB,en,sv"
 			},
 			"extensions": [
 				"golang.Go",
@@ -21,10 +20,8 @@
 				"DavidAnson.vscode-markdownlint",
 				"zenor.makefile-creator",
 				"bungcip.better-toml",
-				"Plex.vscode-protolint",
 				"ms-azuretools.vscode-docker",
 				"zenghongtu.vscode-asciiflow2",
-				"ms-python.python",
 				"anthropic.claude-code"
 			]
 		}

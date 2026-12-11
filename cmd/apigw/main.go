@@ -4,124 +4,116 @@ import (
 	"context"
 	"eduseal/internal/apigw/apiv1"
 	"eduseal/internal/apigw/httpserver"
-	"eduseal/internal/apigw/stream"
+	"eduseal/internal/apigw/queue"
+	"eduseal/internal/apigw/verifier"
 	"eduseal/pkg/configuration"
-	"eduseal/pkg/grpcclient"
-	"eduseal/pkg/kvclient"
+	"eduseal/pkg/kv"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/metric"
 	"eduseal/pkg/trace"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 )
+
+const serviceName = "eduseal_apigw"
 
 type service interface {
 	Close(ctx context.Context) error
 }
 
 func main() {
-	var wg sync.WaitGroup
 	ctx := context.Background()
 
 	services := make(map[string]service)
 
-	cfg, err := configuration.Parse(ctx, logger.NewSimple("Configuration"))
+	cfg, err := configuration.New(configuration.APIGW, logger.NewSimple("Configuration"))
 	if err != nil {
 		panic(err)
 	}
 
-	log, err := logger.New("eduseal_apigw", cfg.Common.Log.FolderPath, cfg.Common.Production)
+	log, err := logger.New(serviceName, cfg.Common.Log.FolderPath, cfg.Common.Production)
 	if err != nil {
 		panic(err)
 	}
 
-	tracer, err := trace.New(ctx, cfg, "eduseal_apigw", log.New("tracer"))
+	tracer, err := trace.New(ctx, cfg, serviceName, log)
 	if err != nil {
 		panic(err)
 	}
 
-	metric, err := metric.New(ctx, cfg, "eduseal_apigw", log.New("metric"))
+	meter, err := metric.New(ctx, cfg, serviceName, log)
 	if err != nil {
 		panic(err)
 	}
 
-	grpcClient, err := grpcclient.New(ctx, cfg, tracer, log.New("grpcclient"))
+	pdfVerifier, err := verifier.New(cfg.APIGW.Verifier.ValidationCertificatesPath, serviceName, cfg.APIGW.Verifier.MaxConcurrent, log)
 	if err != nil {
 		panic(err)
 	}
 
-	kvClient, err := kvclient.New(ctx, cfg, tracer, log.New("kvclient"))
-	services["kvClient"] = kvClient
+	kvClient, err := kv.New(ctx, cfg, tracer, log)
+	services["kv"] = kvClient
 	if err != nil {
 		panic(err)
 	}
 
-	streamService, err := stream.New(ctx, kvClient, tracer, cfg, log.New("stream"))
-	services["streamService"] = streamService
+	queueService, err := queue.New(ctx, kvClient, tracer, cfg, log.New("queue"))
+	services["queue"] = queueService
 	if err != nil {
 		panic(err)
 	}
 
-	apiv1Client, err := apiv1.New(ctx, kvClient, grpcClient, streamService, tracer, metric, cfg, log.New("apiv1"))
+	apiv1Client, err := apiv1.New(ctx, kvClient, pdfVerifier, queueService, tracer, meter, cfg, log)
 	if err != nil {
 		panic(err)
 	}
 
-	httpService, err := httpserver.New(ctx, cfg, apiv1Client, tracer, log.New("httpserver"))
-	services["httpService"] = httpService
+	httpService, err := httpserver.New(ctx, cfg, apiv1Client, tracer, log)
+	services["httpserver"] = httpService
 	if err != nil {
 		panic(err)
 	}
 
-	// Handle sigterm and await termChan signal
+	mainLog := log.New("main")
+
 	termChan := make(chan os.Signal, 1)
 	signal.Notify(termChan, syscall.SIGINT, syscall.SIGTERM)
 
-	<-termChan // Blocks here until interrupted
+	<-termChan
 
-	mainLog := log.New("main")
 	mainLog.Info("HALTING SIGNAL!")
 
-	// Create shutdown context with timeout
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer shutdownCancel()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
-	// 1. Stop HTTP server first - this stops accepting new requests and waits for in-flight requests
-	if httpService, ok := services["httpService"]; ok {
-		mainLog.Info("Shutting down HTTP server - waiting for in-flight requests...")
-		if err := httpService.Close(shutdownCtx); err != nil {
-			mainLog.Error(err, "HTTP server shutdown")
+	// Map iteration order is random, so close the ordered services first:
+	// the HTTP server so no new requests arrive, then the queue.
+	for _, name := range []string{"httpserver", "queue"} {
+		if svc, ok := services[name]; ok {
+			mainLog.Info("Closing service", "service", name)
+
+			if err := svc.Close(shutdownCtx); err != nil {
+				mainLog.Error(err, "Service close", "service", name)
+			}
+
+			delete(services, name)
 		}
-		mainLog.Info("HTTP server stopped")
-		delete(services, "httpService")
 	}
 
-	// 2. Close stream service after HTTP server (no new requests can arrive)
-	if streamService, ok := services["streamService"]; ok {
-		mainLog.Info("Closing stream service...")
-		if err := streamService.Close(shutdownCtx); err != nil {
-			mainLog.Error(err, "Stream service close")
-		}
-		mainLog.Info("Stream service closed")
-		delete(services, "streamService")
-	}
+	// Close the remaining services in any order.
+	for name, svc := range services {
+		mainLog.Info("Closing service", "service", name)
 
-	// 3. Close remaining services
-	for serviceName, service := range services {
-		mainLog.Info("Closing service", "service", serviceName)
-		if err := service.Close(shutdownCtx); err != nil {
-			mainLog.Error(err, "Service close", "service", serviceName)
+		if err := svc.Close(shutdownCtx); err != nil {
+			mainLog.Error(err, "Service close", "service", name)
 		}
 	}
 
 	if err := tracer.Shutdown(shutdownCtx); err != nil {
 		mainLog.Error(err, "Tracer shutdown")
 	}
-
-	wg.Wait() // Block here until are workers are done
 
 	mainLog.Info("Stopped")
 }
