@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -125,8 +126,12 @@ func (v *Client) verify(data string) (result Result) {
 		return v.fail("Error reading PDF: %v", err)
 	}
 
-	first, ok := firstSignature(reader.Trailer().Key("Root"))
-	if !ok {
+	signatures, err := signatureDicts(reader.Trailer().Key("Root"))
+	if err != nil {
+		return v.fail("Error reading PDF: %v", err)
+	}
+
+	if len(signatures) == 0 {
 		return v.fail("No signature found")
 	}
 
@@ -152,7 +157,13 @@ func (v *Client) verify(data string) (result Result) {
 		return v.fail(noTransactionIDMessage)
 	}
 
-	coverage := coverageOf(first, raw)
+	coverage := coverageOfAll(signatures, raw)
+
+	// VerifySignatures does not say which dictionary a signer came from. When it processed a different number of
+	// signatures than the file holds, some dictionary was skipped, and the verdict may belong to another one.
+	if len(signers) != len(signatures) && coverage == CoverageEntireFile {
+		coverage = CoverageUnclear
+	}
 
 	// Anything appended after the signed range means the file is not what was sealed.
 	intact := signer.ValidSignature && coverage == CoverageEntireFile
@@ -228,29 +239,102 @@ func decodeLenient(data string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(string(cleaned))
 }
 
-// firstSignature returns the first signed field of the AcroForm, in field tree order.
-func firstSignature(root pdf.Value) (pdf.Value, bool) {
-	return findSignature(root.Key("AcroForm").Key("Fields"), 0)
+const (
+	maxFieldDepth = 16
+	maxFieldNodes = 4096
+)
+
+var errTooManyFields = errors.New("too many form fields")
+
+// signatureDicts returns the dictionaries that the fields of the AcroForm hold as their value, in field tree order,
+// followed by the certification signature of /Perms /DocMDP when no field holds it. A field whose value is a
+// dictionary is taken as a signature whatever its type says, so a decoy cannot hide by leaving the type out.
+//
+// A crafted /Kids can list one field many times, and the depth bound alone would let that cost fan-out to the power
+// of the depth. Each indirect field is walked once, and the walk fails after maxFieldNodes entries.
+func signatureDicts(root pdf.Value) ([]pdf.Value, error) {
+	walk := fieldWalk{visited: make(map[pdf.Ptr]bool)}
+
+	if err := walk.fields(root.Key("AcroForm").Key("Fields"), 0); err != nil {
+		return nil, err
+	}
+
+	perms := root.Key("Perms").Key("DocMDP")
+	if perms.Kind() == pdf.Dict && !walk.has(perms) {
+		walk.found = append(walk.found, perms)
+	}
+
+	return walk.found, nil
 }
 
-func findSignature(fields pdf.Value, depth int) (pdf.Value, bool) {
-	if depth > 16 || fields.Kind() != pdf.Array {
-		return pdf.Value{}, false
+type fieldWalk struct {
+	visited map[pdf.Ptr]bool
+	nodes   int
+	found   []pdf.Value
+}
+
+func (w *fieldWalk) has(signature pdf.Value) bool {
+	contents := signature.Key("Contents").RawString()
+
+	for _, other := range w.found {
+		if contents != "" && other.Key("Contents").RawString() == contents {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (w *fieldWalk) fields(fields pdf.Value, depth int) error {
+	if depth > maxFieldDepth || fields.Kind() != pdf.Array {
+		return nil
 	}
 
 	for i := range fields.Len() {
-		field := fields.Index(i)
-
-		if value := field.Key("V"); field.Key("FT").Name() == "Sig" && value.Kind() == pdf.Dict {
-			return value, true
+		w.nodes++
+		if w.nodes > maxFieldNodes {
+			return errTooManyFields
 		}
 
-		if sig, ok := findSignature(field.Key("Kids"), depth+1); ok {
-			return sig, true
+		field := fields.Index(i)
+
+		if ptr := field.GetPtr(); ptr.GetID() != 0 {
+			if w.visited[ptr] {
+				continue
+			}
+
+			w.visited[ptr] = true
+		}
+
+		// A field that holds a value is not walked into: its kids would only inherit that value.
+		if value := field.Key("V"); value.Kind() == pdf.Dict {
+			w.found = append(w.found, value)
+			continue
+		}
+
+		if err := w.fields(field.Key("Kids"), depth+1); err != nil {
+			return err
 		}
 	}
 
-	return pdf.Value{}, false
+	return nil
+}
+
+// coverageOfAll is the coverage of the whole set of signatures: ENTIRE_FILE only when every one of them covers the
+// whole file. Otherwise it is the coverage of the first one that does not. A signature that covers less than the
+// file leaves room for a change that the verified signature does not see.
+func coverageOfAll(signatures []pdf.Value, raw []byte) string {
+	if len(signatures) == 0 {
+		return CoverageUnclear
+	}
+
+	for _, signature := range signatures {
+		if coverage := coverageOf(signature, raw); coverage != CoverageEntireFile {
+			return coverage
+		}
+	}
+
+	return CoverageEntireFile
 }
 
 func coverageOf(signature pdf.Value, raw []byte) string {

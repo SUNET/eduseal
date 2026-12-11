@@ -239,10 +239,11 @@ func TestCoverageOf(t *testing.T) {
 		reader, err := pdf.NewReader(bytes.NewReader(raw), int64(len(raw)))
 		require.NoError(t, err)
 
-		signature, ok := firstSignature(reader.Trailer().Key("Root"))
-		require.True(t, ok)
+		signatures, err := signatureDicts(reader.Trailer().Key("Root"))
+		require.NoError(t, err)
+		require.Len(t, signatures, 1)
 
-		return coverageOf(signature, raw)
+		return coverageOf(signatures[0], raw)
 	}
 
 	t.Run("the gap is the contents string", func(t *testing.T) {
@@ -285,6 +286,210 @@ func TestIsContentsGap(t *testing.T) {
 			assert.Equal(t, tc.want, isContentsGap([]byte(tc.gap), contents))
 		})
 	}
+}
+
+// buildPDF writes a pdf with a classic xref table. objects[i] is the body of object i+1, and object 1 is the catalog.
+func buildPDF(objects ...string) []byte {
+	var buf bytes.Buffer
+
+	buf.WriteString("%PDF-1.4\n")
+
+	offsets := make([]int, len(objects))
+
+	for i, body := range objects {
+		offsets[i] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", i+1, body)
+	}
+
+	xref := buf.Len()
+
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+
+	for _, offset := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offset)
+	}
+
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+
+	return buf.Bytes()
+}
+
+func signatureDictsOf(t *testing.T, raw []byte) ([]pdf.Value, error) {
+	t.Helper()
+
+	reader, err := pdf.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	require.NoError(t, err)
+
+	return signatureDicts(reader.Trailer().Key("Root"))
+}
+
+func TestSignatureDicts(t *testing.T) {
+	catalog := "<< /Type /Catalog /AcroForm << /Fields [ 2 0 R ] /SigFlags 3 >> >>"
+
+	t.Run("a field listed many times at every level is walked once", func(t *testing.T) {
+		const levels = 18
+
+		repeated := strings.Repeat("%d 0 R ", 8)
+
+		objects := []string{catalog}
+
+		for level := range levels {
+			next := level + 3
+			objects = append(objects, fmt.Sprintf("<< /T (f) /Kids [ "+repeated+"] >>", next, next, next, next, next, next, next, next))
+		}
+
+		objects = append(objects, "<< /T (leaf) >>")
+
+		type outcome struct {
+			signatures []pdf.Value
+			err        error
+		}
+
+		done := make(chan outcome, 1)
+
+		go func() {
+			signatures, err := signatureDictsOf(t, buildPDF(objects...))
+			done <- outcome{signatures, err}
+		}()
+
+		select {
+		case got := <-done:
+			require.NoError(t, got.err)
+			assert.Empty(t, got.signatures)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the walk of repeated /Kids did not end")
+		}
+	})
+
+	t.Run("too many fields", func(t *testing.T) {
+		const fields = 3 * maxFieldNodes
+
+		var list strings.Builder
+
+		objects := []string{catalog, ""}
+
+		for i := range fields {
+			fmt.Fprintf(&list, "%d 0 R ", i+3)
+
+			objects = append(objects, "<< /T (f) >>")
+		}
+
+		objects[1] = "<< /T (root) /Kids [ " + list.String() + "] >>"
+
+		_, err := signatureDictsOf(t, buildPDF(objects...))
+		assert.ErrorIs(t, err, errTooManyFields)
+	})
+
+	t.Run("a value that is a dictionary is a signature whatever the type says", func(t *testing.T) {
+		raw := buildPDF(catalog, "<< /T (decoy) /V << /ByteRange [0 1 2 3] >> >>")
+
+		signatures, err := signatureDictsOf(t, raw)
+		require.NoError(t, err)
+		assert.Len(t, signatures, 1)
+	})
+}
+
+// appendDecoy adds an update to a sealed pdf. The new catalog lists a decoy field in front of the original signature
+// field. The decoy's value claims a /ByteRange that ends at the end of the file, with only "<>" outside it, and has
+// no /Contents, so the pinned verifier skips it, and it verifies the original signature.
+func appendDecoy(t *testing.T, sealed []byte) []byte {
+	t.Helper()
+
+	reader, err := pdf.NewReader(bytes.NewReader(sealed), int64(len(sealed)))
+	require.NoError(t, err)
+
+	trailer := reader.Trailer()
+	root := trailer.Key("Root")
+
+	size := int(trailer.Key("Size").Int64())
+	pagesID := root.Key("Pages").GetPtr().GetID()
+	fieldID := root.Key("AcroForm").Key("Fields").Index(0).GetPtr().GetID()
+	infoID := trailer.Key("Info").GetPtr().GetID()
+
+	match := regexp.MustCompile(`startxref\s+(\d+)\s+%%EOF\s*$`).FindSubmatch(sealed)
+	require.NotNil(t, match, "the sealed pdf must end with startxref")
+
+	// The sealed pdf ends with a cross-reference stream, and its /Size does not count that stream, so the new
+	// objects are numbered from size+1.
+	catalogID, decoyID, xrefID := size+1, size+2, size+3
+
+	build := func(firstLen, secondStart, secondLen int) []byte {
+		var buf bytes.Buffer
+
+		buf.Write(sealed)
+		buf.WriteString("\n")
+
+		catalog := buf.Len()
+
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [ %d 0 R %d 0 R ] /SigFlags 3 >> >>\nendobj\n",
+			catalogID, pagesID, decoyID, fieldID)
+
+		decoy := buf.Len()
+
+		// The numbers have a fixed width, so the offsets do not depend on them.
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /FT /Sig /T (decoy) /V << /Type /Sig /ByteRange [0 %-10d %-10d %-10d] /Pad <> >> >>\nendobj\n",
+			decoyID, firstLen, secondStart, secondLen)
+
+		xref := buf.Len()
+
+		// An update of a file that has a cross-reference stream needs one as well: /Prev must point at a table
+		// when the update has a table. The stream is not compressed, and its three entries are 1 byte for the
+		// type, 4 for the offset and 1 for the generation.
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /XRef /Size %d /W [ 1 4 1 ] /Index [ %d 3 ] /Prev %s /Root %d 0 R /Info %d 0 R /Length 18 >>\nstream\n",
+			xrefID, xrefID+1, catalogID, match[1], catalogID, infoID)
+
+		for _, offset := range []int{catalog, decoy, xref} {
+			buf.Write([]byte{1, byte(offset >> 24), byte(offset >> 16), byte(offset >> 8), byte(offset), 0})
+		}
+
+		fmt.Fprintf(&buf, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", xref)
+
+		return buf.Bytes()
+	}
+
+	probe := build(0, 0, 0)
+	gap := bytes.Index(probe, []byte("/Pad <>")) + len("/Pad ")
+
+	return build(gap, gap+2, len(probe)-gap-2)
+}
+
+func TestVerifyDecoySignatureField(t *testing.T) {
+	key, cert, certsDir := testRoot(t)
+	client := newClient(t, certsDir)
+
+	sealed, err := base64.StdEncoding.DecodeString(sealWith(t, key, cert, "tx-decoy"))
+	require.NoError(t, err)
+
+	attacked := appendDecoy(t, sealed)
+
+	t.Run("the decoy looks like a signature of the whole file", func(t *testing.T) {
+		signatures, err := signatureDictsOf(t, attacked)
+		require.NoError(t, err)
+		require.Len(t, signatures, 2)
+
+		assert.Equal(t, CoverageEntireFile, coverageOf(signatures[0], attacked))
+		assert.NotEqual(t, CoverageEntireFile, coverageOf(signatures[1], attacked), "the original stops before the update")
+	})
+
+	t.Run("the verdict is not intact", func(t *testing.T) {
+		got, err := client.Verify(t.Context(), base64.StdEncoding.EncodeToString(attacked))
+		require.NoError(t, err)
+
+		require.Empty(t, got.Error)
+		require.Equal(t, "tx-decoy", got.TransactionID, "the verdict must come from the signature check, not from a read error")
+
+		assert.False(t, got.IntactSignature)
+		assert.False(t, got.ValidSignature)
+		assert.NotEqual(t, CoverageEntireFile, got.Coverage)
+	})
+
+	t.Run("the sealed pdf without the decoy is intact", func(t *testing.T) {
+		got, err := client.Verify(t.Context(), base64.StdEncoding.EncodeToString(sealed))
+		require.NoError(t, err)
+
+		assert.True(t, got.IntactSignature)
+		assert.True(t, got.ValidSignature)
+	})
 }
 
 func TestVerifySealedByGo(t *testing.T) {
