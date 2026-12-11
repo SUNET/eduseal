@@ -116,6 +116,14 @@ func newClient(t *testing.T, certsDir string) *Client {
 	return client
 }
 
+// forceRecheck lets the next verification look at the trust root directory, which is checked at most once a second.
+func forceRecheck(client *Client) {
+	client.roots.mu.Lock()
+	defer client.roots.mu.Unlock()
+
+	client.roots.lastCheck = time.Time{}
+}
+
 func readBase64(t *testing.T, path string) string {
 	t.Helper()
 
@@ -367,16 +375,36 @@ func TestVerifyMultipleRoots(t *testing.T) {
 		assertUntrusted(t, client, sealedB)
 
 		writeRoots(t, dir, "b.pem", certB)
-
-		// A fresh write can leave the directory mtime unchanged, and the pool is checked at most once a second.
-		future := time.Now().Add(time.Minute)
-		require.NoError(t, os.Chtimes(dir, future, future))
-
-		client.roots.mu.Lock()
-		client.roots.lastCheck = time.Time{}
-		client.roots.mu.Unlock()
+		forceRecheck(client)
 
 		assertValid(t, client, sealedA, "tx-a")
+		assertValid(t, client, sealedB, "tx-b")
+	})
+
+	t.Run("root overwritten in place is picked up", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRoots(t, dir, "root.pem", certA)
+
+		client := newClient(t, dir)
+
+		assertValid(t, client, sealedA, "tx-a")
+		assertUntrusted(t, client, sealedB)
+
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+
+		writeRoots(t, dir, "root.pem", certB)
+
+		// Overwriting a file leaves the directory mtime as it was. Restore it in case the filesystem moved it, and move
+		// the file mtime so that a coarse clock cannot hide the change.
+		require.NoError(t, os.Chtimes(dir, info.ModTime(), info.ModTime()))
+
+		future := time.Now().Add(time.Minute)
+		require.NoError(t, os.Chtimes(filepath.Join(dir, "root.pem"), future, future))
+
+		forceRecheck(client)
+
+		assertUntrusted(t, client, sealedA)
 		assertValid(t, client, sealedB, "tx-b")
 	})
 

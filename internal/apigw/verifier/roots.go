@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,15 +17,15 @@ import (
 
 const rootsCheckInterval = time.Second
 
-// roots is a trust pool loaded from a directory and reloaded when the directory changes.
+// roots is a trust pool loaded from a directory and reloaded when its certificate files change.
 type roots struct {
 	dir string
 	log *logger.Log
 
-	mu        sync.Mutex
-	pool      *x509.CertPool
-	modTime   time.Time
-	lastCheck time.Time
+	mu          sync.Mutex
+	pool        *x509.CertPool
+	fingerprint string
+	lastCheck   time.Time
 }
 
 func newRoots(dir string, log *logger.Log) (*roots, error) {
@@ -37,8 +38,8 @@ func newRoots(dir string, log *logger.Log) (*roots, error) {
 	return r, nil
 }
 
-// get returns the current pool, reloading it when the directory changed since the last call.
-// A failed reload keeps the previous pool.
+// get returns the current pool, reloading it when a certificate file was added, removed, replaced or overwritten
+// since the last call. A failed reload keeps the previous pool.
 func (r *roots) get() *x509.CertPool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -49,17 +50,17 @@ func (r *roots) get() *x509.CertPool {
 
 	r.lastCheck = time.Now()
 
-	info, err := os.Stat(r.dir)
+	names, current, err := scanRoots(r.dir)
 	if err != nil {
-		r.log.Error(err, "failed to stat validation certificates directory")
+		r.log.Error(err, "failed to scan validation certificates directory")
 		return r.pool
 	}
 
-	if info.ModTime().Equal(r.modTime) {
+	if current == r.fingerprint {
 		return r.pool
 	}
 
-	if err := r.loadLocked(); err != nil {
+	if err := r.loadLocked(names, current); err != nil {
 		r.log.Error(err, "failed to reload validation certificates, keeping previous")
 	}
 
@@ -70,22 +71,27 @@ func (r *roots) load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return r.loadLocked()
+	names, current, err := scanRoots(r.dir)
+	if err != nil {
+		return err
+	}
+
+	return r.loadLocked(names, current)
 }
 
-// loadLocked reads every .crt, .pem and .der file. Unreadable files are skipped with a warning.
-func (r *roots) loadLocked() error {
-	info, err := os.Stat(r.dir)
+// scanRoots lists the .crt, .pem and .der files of dir in name order. The fingerprint changes when the directory or
+// any of those files changes, including an overwrite in place, which leaves the directory modification time as it
+// was. Files are followed through symbolic links, so a link that is swapped for another target is seen as well.
+func scanRoots(dir string) (names []string, fingerprint string, err error) {
+	info, err := os.Stat(dir)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 
-	entries, err := os.ReadDir(r.dir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-
-	names := make([]string, 0, len(entries))
 
 	for _, entry := range entries {
 		switch strings.ToLower(filepath.Ext(entry.Name())) {
@@ -96,6 +102,28 @@ func (r *roots) loadLocked() error {
 
 	sort.Strings(names)
 
+	var sum strings.Builder
+
+	sum.WriteString(strconv.FormatInt(info.ModTime().UnixNano(), 10))
+
+	for _, name := range names {
+		sum.WriteString("|" + name)
+
+		fileInfo, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			sum.WriteString(":unreadable")
+			continue
+		}
+
+		sum.WriteString(":" + strconv.FormatInt(fileInfo.Size(), 10) + ":" + strconv.FormatInt(fileInfo.ModTime().UnixNano(), 10))
+	}
+
+	return names, sum.String(), nil
+}
+
+// loadLocked reads the named files. Unreadable files are skipped with a warning. fingerprint is the one that was
+// taken before the files were read, so a change during the read is noticed by the next check.
+func (r *roots) loadLocked(names []string, fingerprint string) error {
 	pool := x509.NewCertPool()
 	loaded := 0
 
@@ -119,7 +147,7 @@ func (r *roots) loadLocked() error {
 		return fmt.Errorf("%w in %s", helpers.ErrNoRootCertificates, r.dir)
 	}
 
-	r.pool, r.modTime, r.lastCheck = pool, info.ModTime(), time.Now()
+	r.pool, r.fingerprint, r.lastCheck = pool, fingerprint, time.Now()
 
 	return nil
 }
