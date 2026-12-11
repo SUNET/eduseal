@@ -400,4 +400,31 @@ func TestClose(t *testing.T) {
 		require.ErrorIs(t, service.Close(ctx), context.DeadlineExceeded)
 		assert.True(t, service.closed.Load())
 	})
+
+	t.Run("a Close that gave up does not leave the lock held", func(t *testing.T) {
+		service := newService(&fakeSealer{}, &fakeSession{})
+
+		service.handling.Lock()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+
+		require.ErrorIs(t, service.Close(ctx), context.DeadlineExceeded)
+
+		// The seal ends after Close gave up. The next message must not wait for a lock that nobody holds.
+		service.handling.Unlock()
+
+		msg := newMsg(t)
+		done := make(chan error, 1)
+
+		go func() { done <- service.handle(t.Context(), &fakePublisher{}, msg) }()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			assert.True(t, msg.naked, "the service is closed, so the message is nacked")
+		case <-time.After(2 * time.Second):
+			t.Fatal("handle is blocked on a lock that nobody holds")
+		}
+	})
 }

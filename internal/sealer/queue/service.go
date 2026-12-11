@@ -115,17 +115,27 @@ func (s *Service) Close(ctx context.Context) error {
 
 	s.closed.Store(true)
 
+	// The goroutine hands the lock over through an unbuffered send, so it is either received by Close, which then
+	// releases it, or given up here when ctx ends first. A lock that nobody owns would block every later message.
 	locked := make(chan struct{})
+	abandoned := make(chan struct{})
 
 	go func() {
 		s.handling.Lock()
-		close(locked)
+
+		select {
+		case locked <- struct{}{}:
+		case <-abandoned:
+			s.handling.Unlock()
+		}
 	}()
 
 	select {
 	case <-locked:
 		defer s.handling.Unlock()
 	case <-ctx.Done():
+		close(abandoned)
+
 		return fmt.Errorf("wait for seal in progress: %w", ctx.Err())
 	}
 
