@@ -189,26 +189,10 @@ func TestSealTrailers(t *testing.T) {
 		"two revisions with two spaces":         twoRevisionPDF("<<  /Size  6  /Root  1 0 R  /Info 4 0 R  /Prev  %d  >>"),
 	}
 
-	// pdfsign rewrites the classic trailer by editing its text, and a spacing that it does not expect leaves the new
-	// trailer pointing at the old revision. pdfsign still reports success, so Seal has to notice.
-	unreachable := map[string]bool{
-		"two spaces between keys and values":    true,
-		"a value on a line of its own":          true,
-		"a newline between /Root and its value": true,
-		"two revisions with two spaces":         true,
-	}
-
+	// pdfsign builds the trailer of the update from the values of the reader, so every spelling seals.
 	for name, raw := range inputs {
 		t.Run(name, func(t *testing.T) {
 			out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
-
-			if unreachable[name] {
-				assert.ErrorIs(t, err, helpers.ErrUnsupportedPDF)
-				assert.Empty(t, out, "a document without a reachable seal must not be returned")
-
-				return
-			}
-
 			require.NoError(t, err)
 
 			sealed, err := base64.StdEncoding.DecodeString(out)
