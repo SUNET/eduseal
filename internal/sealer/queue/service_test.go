@@ -87,6 +87,21 @@ func (s *fakeSealer) Seal(_, _ string) (string, error) {
 	return "sealed", nil
 }
 
+// fakeConsumer answers Info only. Any other method panics, as the embedded interface is nil.
+type fakeConsumer struct {
+	jetstream.Consumer
+
+	info  *jetstream.ConsumerInfo
+	err   error
+	reads atomic.Int32
+}
+
+func (c *fakeConsumer) Info(context.Context) (*jetstream.ConsumerInfo, error) {
+	c.reads.Add(1)
+
+	return c.info, c.err
+}
+
 type fakeSession struct{ reopened int }
 
 func (s *fakeSession) Reopen() error { s.reopened++; return nil }
@@ -244,6 +259,39 @@ func TestHandle(t *testing.T) {
 		assert.True(t, msg.acked)
 		// One report at the start, then one per heartbeat while the seal runs.
 		assert.GreaterOrEqual(t, msg.inProgress.Load(), int32(5))
+	})
+
+	t.Run("the heartbeat follows the consumer that apigw changed after start", func(t *testing.T) {
+		service := newService(&fakeSealer{}, &fakeSession{})
+
+		// The sealer started first and saw the default ack wait.
+		service.heartbeat = 10 * time.Second
+
+		consumer := &fakeConsumer{info: &jetstream.ConsumerInfo{Config: jetstream.ConsumerConfig{
+			AckWait: 30 * time.Second,
+			BackOff: []time.Duration{600 * time.Millisecond, time.Second},
+		}}}
+		service.consumer = consumer
+
+		msg := newMsg(t)
+
+		require.NoError(t, service.handle(t.Context(), &fakePublisher{}, msg))
+
+		assert.Equal(t, int32(1), consumer.reads.Load())
+		assert.Equal(t, 200*time.Millisecond, service.heartbeat)
+	})
+
+	t.Run("a consumer that cannot be read keeps the last heartbeat", func(t *testing.T) {
+		service := newService(&fakeSealer{}, &fakeSession{})
+		service.heartbeat = 10 * time.Second
+		service.consumer = &fakeConsumer{err: errors.New("nats down")}
+
+		msg := newMsg(t)
+
+		require.NoError(t, service.handle(t.Context(), &fakePublisher{}, msg))
+
+		assert.True(t, msg.acked)
+		assert.Equal(t, 10*time.Second, service.heartbeat)
 	})
 
 	t.Run("message after close is nacked, not sealed", func(t *testing.T) {

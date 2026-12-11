@@ -38,6 +38,9 @@ type publisher interface {
 // defaultHeartbeat is used when the consumer reports no acknowledgement deadline.
 const defaultHeartbeat = 250 * time.Millisecond
 
+// refreshTimeout bounds the read of the consumer settings before a message is sealed.
+const refreshTimeout = 2 * time.Second
+
 // Service pulls one seal request at a time.
 type Service struct {
 	cfg      *model.Cfg
@@ -183,6 +186,29 @@ func heartbeatInterval(info *jetstream.ConsumerInfo) time.Duration {
 	return shortest / 3
 }
 
+// refreshHeartbeat reads the settings of the consumer again. apigw owns them and may set BackOff after the sealer has
+// started, which makes the server wait for less than the value that New saw. A failed read keeps the last interval.
+// The caller holds s.handling, which also guards s.heartbeat.
+func (s *Service) refreshHeartbeat(ctx context.Context) {
+	if s.consumer == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
+
+	info, err := s.consumer.Info(ctx)
+	if err != nil {
+		s.log.Error(err, "failed to read the consumer, keeping the heartbeat", "heartbeat", s.heartbeat.String())
+		return
+	}
+
+	if interval := heartbeatInterval(info); interval != s.heartbeat {
+		s.log.Info("Heartbeat changed", "from", s.heartbeat.String(), "to", interval.String())
+		s.heartbeat = interval
+	}
+}
+
 // keepAlive reports msg as in progress now and then every s.heartbeat, until the returned function is called.
 func (s *Service) keepAlive(msg jetstream.Msg, msgID string) (stop func()) {
 	interval := s.heartbeat
@@ -239,6 +265,8 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 	}
 
 	msgID := msg.Headers().Get("Nats-Msg-Id")
+
+	s.refreshHeartbeat(ctx)
 
 	defer s.keepAlive(msg, msgID)()
 
