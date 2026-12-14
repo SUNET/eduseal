@@ -14,6 +14,7 @@ import (
 	"eduseal/pkg/model"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -540,6 +541,13 @@ func sealWithOCSP(t *testing.T, key *rsa.PrivateKey, cert *x509.Certificate, tra
 	response, err := ocsp.CreateResponse(cert, cert, template, key)
 	require.NoError(t, err)
 
+	return sealWithOCSPBytes(t, key, cert, transactionID, response)
+}
+
+// sealWithOCSPBytes seals the plain test pdf and embeds response, which need not be a valid OCSP response.
+func sealWithOCSPBytes(t *testing.T, key *rsa.PrivateKey, cert *x509.Certificate, transactionID string, response []byte) string {
+	t.Helper()
+
 	plain, err := os.ReadFile(plainPDF)
 	require.NoError(t, err)
 
@@ -588,6 +596,51 @@ func TestVerifyEmbeddedRevocation(t *testing.T) {
 		assert.True(t, got.IntactSignature)
 		assert.True(t, got.ValidSignature)
 	})
+
+	// The test certificate has no extended key usage, so the library joins that error with the revocation error.
+	t.Run("an embedded response that cannot be parsed is not valid", func(t *testing.T) {
+		got, err := client.Verify(t.Context(), sealWithOCSPBytes(t, key, cert, "tx-garbage", []byte{0x30, 0x00}))
+		require.NoError(t, err)
+
+		require.Empty(t, got.Error)
+		require.Equal(t, "tx-garbage", got.TransactionID, "the verdict must come from the signature check, not from a read error")
+
+		assert.True(t, got.IntactSignature, "the signature itself is fine")
+		assert.False(t, got.ValidSignature)
+	})
+}
+
+func TestBlockingErrors(t *testing.T) {
+	keyUsage := errors.New("certificate has no Extended Key Usage extension")
+	parseErr := errors.New("Failed to parse OCSP response: malformed")
+	chain := errors.New("certificate chain could not be verified")
+
+	cases := map[string]struct {
+		errs []error
+		want []string
+	}{
+		"no errors":                  {errs: nil, want: nil},
+		"key usage alone is dropped": {errs: []error{keyUsage}, want: nil},
+		"other error is kept":        {errs: []error{parseErr}, want: []string{parseErr.Error()}},
+		"joined key usage and revocation keeps only the revocation": {
+			errs: []error{errors.Join(keyUsage, parseErr)},
+			want: []string{parseErr.Error()},
+		},
+		"nested joins are unwrapped": {
+			errs: []error{errors.Join(keyUsage, errors.Join(chain, parseErr))},
+			want: []string{chain.Error(), parseErr.Error()},
+		},
+		"joined key usage errors are all dropped": {
+			errs: []error{errors.Join(keyUsage, keyUsage)},
+			want: nil,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, blockingErrors(tc.errs))
+		})
+	}
 }
 
 func TestVerifyMultipleRoots(t *testing.T) {

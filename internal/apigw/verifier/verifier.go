@@ -213,20 +213,34 @@ func (v *Client) verify(data string) (result Result) {
 }
 
 // blockingErrors drops key usage policy errors, which pyHanko does not enforce for the sealing certificate.
+// The library joins the errors of one certificate, so a joined error is unwrapped and only its key usage parts are
+// dropped. Any other part, for example a revocation error, still blocks.
 func blockingErrors(errs []error) []string {
 	var out []string
 
 	for _, err := range errs {
-		msg := err.Error()
-
-		if strings.Contains(strings.ToLower(msg), "key usage") {
-			continue
-		}
-
-		out = append(out, msg)
+		out = appendBlocking(out, err)
 	}
 
 	return out
+}
+
+func appendBlocking(out []string, err error) []string {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, part := range joined.Unwrap() {
+			out = appendBlocking(out, part)
+		}
+
+		return out
+	}
+
+	msg := err.Error()
+
+	if strings.Contains(strings.ToLower(msg), "key usage") {
+		return out
+	}
+
+	return append(out, msg)
 }
 
 // decodeLenient mirrors Python's b64decode(validate=False): characters outside the alphabet are dropped.
