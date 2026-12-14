@@ -136,13 +136,14 @@ func (v *Client) verify(data string) (result Result) {
 	}
 
 	// The EKU policy is off (no RequiredEKUs or AllowedEKUs): pyHanko does not enforce it
-	// for the sealing certificate. Revocation is not checked, to avoid network calls.
+	// for the sealing certificate. OCSP responses and CRLs embedded in the signature are applied, so a revoked
+	// signer is rejected. The external lookups stay off (EnableExternalRevocationCheck is false), to avoid network calls.
 	options := &verify.VerifyOptions{
 		RequireDigitalSignatureKU:     true,
 		ValidateTimestampCertificates: true,
 		HTTPTimeout:                   verifyHTTPTimeout,
 		TrustedRoots:                  v.roots.get(),
-		SkipRevocationCheck:           true,
+		EnableExternalRevocationCheck: false,
 	}
 
 	signers, _ := verify.VerifySignatures(reader, bytes.NewReader(raw), size, options)
@@ -184,13 +185,16 @@ func (v *Client) verify(data string) (result Result) {
 		}
 	}
 
-	valid := intact && signer.TrustedIssuer && docMDPOK && len(validationErrors) == 0
+	// The library keeps only the first certificate error, and the key usage error of the sealing certificate comes
+	// before a revocation error and is dropped above. RevokedCertificate is set either way, so it is checked on its own.
+	valid := intact && signer.TrustedIssuer && docMDPOK && !signer.RevokedCertificate && len(validationErrors) == 0
 
 	if !valid {
 		v.log.Info("Signature verdict failed",
 			"transaction_id", transactionID,
 			"intact", intact,
 			"trusted_issuer", signer.TrustedIssuer,
+			"revoked", signer.RevokedCertificate,
 			"coverage", coverage,
 			"docmdp_ok", docMDPOK,
 			"errors", validationErrors,

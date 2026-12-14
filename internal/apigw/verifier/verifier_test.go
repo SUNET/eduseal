@@ -25,8 +25,11 @@ import (
 	"time"
 
 	"github.com/digitorus/pdf"
+	"github.com/digitorus/pdfsign"
+	"github.com/digitorus/pdfsign/revocation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ocsp"
 )
 
 const plainPDF = "../../sealer/seal/testdata/plain.pdf"
@@ -514,6 +517,77 @@ func TestVerifySealedByGo(t *testing.T) {
 	assert.Equal(t, "ENTIRE_FILE", got.Coverage)
 	assert.Equal(t, "NONE", got.ModificationLevel)
 	assert.True(t, got.DocMDPOK)
+}
+
+// sealWithOCSP seals the plain test pdf like sealWith, and embeds an OCSP response with the given status for cert.
+func sealWithOCSP(t *testing.T, key *rsa.PrivateKey, cert *x509.Certificate, transactionID string, status int) string {
+	t.Helper()
+
+	now := time.Now()
+
+	template := ocsp.Response{
+		Status:       status,
+		SerialNumber: cert.SerialNumber,
+		ThisUpdate:   now.Add(-time.Minute),
+		NextUpdate:   now.Add(time.Hour),
+	}
+
+	if status == ocsp.Revoked {
+		template.RevokedAt = now.Add(-time.Minute)
+		template.RevocationReason = ocsp.KeyCompromise
+	}
+
+	response, err := ocsp.CreateResponse(cert, cert, template, key)
+	require.NoError(t, err)
+
+	plain, err := os.ReadFile(plainPDF)
+	require.NoError(t, err)
+
+	doc, err := pdfsign.Open(bytes.NewReader(plain), int64(len(plain)))
+	require.NoError(t, err)
+
+	require.NoError(t, doc.SetInfo("Keywords", "transaction_id:"+transactionID))
+
+	// The revocation function is only called for the certificates of a chain.
+	doc.Sign(key, cert).
+		SignerName("eduSeal").
+		CertificateChains([][]*x509.Certificate{{cert}}).
+		RevocationFunction(func(_, _ *x509.Certificate, info *revocation.InfoArchival) error {
+			return info.AddOCSP(response)
+		})
+
+	var sealed bytes.Buffer
+
+	_, err = doc.Write(&sealed)
+	require.NoError(t, err)
+
+	return base64.StdEncoding.EncodeToString(sealed.Bytes())
+}
+
+func TestVerifyEmbeddedRevocation(t *testing.T) {
+	key, cert, certsDir := testRoot(t)
+	client := newClient(t, certsDir)
+
+	t.Run("an embedded response that marks the signer revoked is not valid", func(t *testing.T) {
+		got, err := client.Verify(t.Context(), sealWithOCSP(t, key, cert, "tx-revoked", ocsp.Revoked))
+		require.NoError(t, err)
+
+		require.Empty(t, got.Error)
+		require.Equal(t, "tx-revoked", got.TransactionID, "the verdict must come from the signature check, not from a read error")
+
+		assert.True(t, got.IntactSignature, "the signature itself is fine")
+		assert.False(t, got.ValidSignature)
+	})
+
+	t.Run("an embedded response that marks the signer good is valid", func(t *testing.T) {
+		got, err := client.Verify(t.Context(), sealWithOCSP(t, key, cert, "tx-good", ocsp.Good))
+		require.NoError(t, err)
+
+		require.Empty(t, got.Error)
+
+		assert.True(t, got.IntactSignature)
+		assert.True(t, got.ValidSignature)
+	})
 }
 
 func TestVerifyMultipleRoots(t *testing.T) {
