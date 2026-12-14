@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 	"time"
 
 	"github.com/digitorus/pdf"
@@ -20,6 +21,9 @@ import (
 )
 
 const slowSealLimit = 4 * time.Second
+
+// urlSafeToStandard maps the URL-safe alphabet onto the standard one, so that either alphabet decodes.
+var urlSafeToStandard = strings.NewReplacer("-", "+", "_", "/")
 
 // SignerProvider returns the current signing key and certificate. It may return a new key after a session restart.
 type SignerProvider interface {
@@ -42,7 +46,8 @@ func New(cfg *model.Cfg, provider SignerProvider, log *logger.Log) *Client {
 	}
 }
 
-// Seal signs a URL-safe base64 encoded PDF and returns the sealed PDF as standard base64.
+// Seal signs a base64 encoded PDF and returns the sealed PDF as standard base64. The input may use the standard
+// or the URL-safe alphabet, as apigw accepts standard base64 and forwards it unchanged.
 func (c *Client) Seal(transactionID, data string) (string, error) {
 	start := time.Now()
 
@@ -51,7 +56,7 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", fmt.Errorf("pkcs11 signer: %w", err)
 	}
 
-	pdfBytes, err := base64.URLEncoding.DecodeString(data)
+	pdfBytes, err := base64.StdEncoding.DecodeString(urlSafeToStandard.Replace(data))
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", helpers.ErrNotBase64, err)
 	}

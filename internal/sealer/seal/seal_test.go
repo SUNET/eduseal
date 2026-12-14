@@ -391,6 +391,32 @@ func TestSeal(t *testing.T) {
 		assert.True(t, resp.Signers[0].ValidSignature)
 	})
 
+	t.Run("standard and URL-safe base64 give the same seal input", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("testdata", "plain.pdf"))
+		require.NoError(t, err)
+
+		standard := base64.StdEncoding.EncodeToString(raw)
+		urlSafe := base64.URLEncoding.EncodeToString(raw)
+
+		require.NotEqual(t, standard, urlSafe, "the fixture must hold characters that differ between the alphabets")
+		require.True(t, strings.ContainsAny(standard, "+/"))
+
+		for name, data := range map[string]string{"standard": standard, "url-safe": urlSafe} {
+			out, err := client.Seal("abc-123", data)
+			require.NoError(t, err, name)
+
+			sealed, err := base64.StdEncoding.DecodeString(out)
+			require.NoError(t, err, name)
+
+			assert.True(t, bytes.HasPrefix(sealed, raw), name)
+
+			resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
+			require.NoError(t, err, name)
+			require.Len(t, resp.Signers, 1, name)
+			assert.True(t, resp.Signers[0].ValidSignature, name)
+		}
+	})
+
 	t.Run("input that is not base64", func(t *testing.T) {
 		_, err := client.Seal("abc-123", "!!not base64!!")
 		assert.ErrorIs(t, err, helpers.ErrNotBase64)

@@ -88,7 +88,7 @@ Reproduces the behaviour of the former Python sealer.
 ### Seal logic
 Errors come from `pkg/helpers`. Errors about the pdf itself are sent to the caller, as described above. Any other failure, for example an HSM error, is retried and then nacked, so it only appears in the sealer log.
 
-1. Decode `data` as URL-safe base64. Error: `helpers.ErrNotBase64`.
+1. Decode `data` as base64, in the standard or the URL-safe alphabet (apigw validates standard base64 and forwards it unchanged). Error: `helpers.ErrNotBase64`.
 2. Parse the PDF. Error: `helpers.ErrInvalidPDF`.
 3. If the trailer has `/Encrypt`, return `helpers.ErrEncryptedPDF`. Without an `/Info` dictionary, return `helpers.ErrNoInfoDictionary`.
 3b. If the pdf already holds a signature, return `helpers.ErrAlreadySigned`: a second signature leaves the first one without full coverage, so the document would not validate.
