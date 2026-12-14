@@ -20,6 +20,9 @@ func (s *Service) Run(ctx context.Context) error {
 	for ctx.Err() == nil && !s.closed.Load() {
 		s.markHealth(s.conn.IsConnected())
 
+		// Before the fetch, so that no message waits for this read without a heartbeat.
+		s.refreshHeartbeat(ctx)
+
 		batch, err := s.consumer.Fetch(1, jetstream.FetchMaxWait(time.Second))
 		if err != nil {
 			if ctx.Err() != nil {

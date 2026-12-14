@@ -273,12 +273,26 @@ func TestHandle(t *testing.T) {
 		}}}
 		service.consumer = consumer
 
+		service.refreshHeartbeat(t.Context())
+
+		assert.Equal(t, int32(1), consumer.reads.Load())
+		assert.Equal(t, 200*time.Millisecond, service.heartbeat)
+	})
+
+	t.Run("handle does not read the consumer before its first report", func(t *testing.T) {
+		service := newService(&fakeSealer{}, &fakeSession{})
+		service.heartbeat = 10 * time.Second
+
+		// Run reads the settings before it fetches. handle must not, as that read would delay the first report.
+		consumer := &fakeConsumer{info: &jetstream.ConsumerInfo{}}
+		service.consumer = consumer
+
 		msg := newMsg(t)
 
 		require.NoError(t, service.handle(t.Context(), &fakePublisher{}, msg))
 
-		assert.Equal(t, int32(1), consumer.reads.Load())
-		assert.Equal(t, 200*time.Millisecond, service.heartbeat)
+		assert.Zero(t, consumer.reads.Load())
+		assert.GreaterOrEqual(t, msg.inProgress.Load(), int32(1))
 	})
 
 	t.Run("a consumer that cannot be read keeps the last heartbeat", func(t *testing.T) {
@@ -286,11 +300,8 @@ func TestHandle(t *testing.T) {
 		service.heartbeat = 10 * time.Second
 		service.consumer = &fakeConsumer{err: errors.New("nats down")}
 
-		msg := newMsg(t)
+		service.refreshHeartbeat(t.Context())
 
-		require.NoError(t, service.handle(t.Context(), &fakePublisher{}, msg))
-
-		assert.True(t, msg.acked)
 		assert.Equal(t, 10*time.Second, service.heartbeat)
 	})
 

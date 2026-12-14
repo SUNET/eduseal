@@ -188,7 +188,8 @@ func heartbeatInterval(info *jetstream.ConsumerInfo) time.Duration {
 
 // refreshHeartbeat reads the settings of the consumer again. apigw owns them and may set BackOff after the sealer has
 // started, which makes the server wait for less than the value that New saw. A failed read keeps the last interval.
-// The caller holds s.handling, which also guards s.heartbeat.
+// Run calls it between messages, never inside handle: a message that is already fetched must not wait for this read
+// before its first in-progress report. Run, handle and keepAlive use s.heartbeat from one goroutine.
 func (s *Service) refreshHeartbeat(ctx context.Context) {
 	if s.consumer == nil {
 		return
@@ -265,8 +266,6 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 	}
 
 	msgID := msg.Headers().Get("Nats-Msg-Id")
-
-	s.refreshHeartbeat(ctx)
 
 	defer s.keepAlive(msg, msgID)()
 
