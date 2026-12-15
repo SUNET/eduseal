@@ -21,7 +21,7 @@ func (s *Service) endpointHealth(ctx context.Context, c *gin.Context) (any, erro
 }
 
 // endpointSignPDF signs a PDF EduSeal
-func (s *Service) endpointSignPDF(ctx context.Context, c *gin.Context) (interface{}, error) {
+func (s *Service) endpointSignPDF(ctx context.Context, c *gin.Context) (any, error) {
 	ctx, span := s.tracer.Start(ctx, "httpserver:endpointSignPDF")
 	defer span.End()
 
@@ -39,7 +39,7 @@ func (s *Service) endpointSignPDF(ctx context.Context, c *gin.Context) (interfac
 }
 
 // endpointValidatePDF validates a signed PDF EduSeal
-func (s *Service) endpointValidatePDF(ctx context.Context, c *gin.Context) (interface{}, error) {
+func (s *Service) endpointValidatePDF(ctx context.Context, c *gin.Context) (any, error) {
 	ctx, span := s.tracer.Start(ctx, "httpserver:endpointValidatePDF")
 	defer span.End()
 
@@ -57,7 +57,7 @@ func (s *Service) endpointValidatePDF(ctx context.Context, c *gin.Context) (inte
 }
 
 // endpointGetSignedPDF returns a signed PDF EduSeal
-func (s *Service) endpointGetSignedPDF(ctx context.Context, c *gin.Context) (interface{}, error) {
+func (s *Service) endpointGetSignedPDF(ctx context.Context, c *gin.Context) (any, error) {
 	ctx, span := s.tracer.Start(ctx, "httpserver:endpointGetSignedPDF")
 	defer span.End()
 

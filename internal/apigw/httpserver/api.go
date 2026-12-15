@@ -3,7 +3,7 @@ package httpserver
 import (
 	"context"
 	"eduseal/internal/apigw/apiv1"
-	"eduseal/internal/gen/status/v1_status"
+	"eduseal/pkg/model"
 )
 
 // Apiv1 interface
@@ -14,5 +14,5 @@ type Apiv1 interface {
 	PDFGetSigned(ctx context.Context, req *apiv1.PDFGetSignedRequest) (*apiv1.PDFGetSignedReply, error)
 
 	// misc endpoints
-	Health(ctx context.Context) (*v1_status.StatusReply, error)
+	Health(ctx context.Context) (*model.StatusReply, error)
 }

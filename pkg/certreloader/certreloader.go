@@ -2,6 +2,7 @@ package certreloader
 
 import (
 	"crypto/tls"
+	"eduseal/pkg/helpers"
 	"eduseal/pkg/logger"
 	"fmt"
 	"path/filepath"
@@ -12,22 +13,23 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// CertReloader watches a TLS cert+key file pair on disk and atomically
+// Client watches a TLS cert+key file pair on disk and atomically
 // reloads them when the files change. It exposes GetCertificate and
 // GetClientCertificate callbacks suitable for tls.Config.
-type CertReloader struct {
-	certPath string
-	keyPath  string
-	cert     atomic.Pointer[tls.Certificate]
-	log      *logger.Log
-	watcher  *fsnotify.Watcher
-	done     chan struct{}
+type Client struct {
+	certPath  string
+	keyPath   string
+	cert      atomic.Pointer[tls.Certificate]
+	log       *logger.Log
+	watcher   *fsnotify.Watcher
+	done      chan struct{}
+	loop      sync.WaitGroup
 	closeOnce sync.Once
 }
 
 // New loads the initial certificate and starts watching for file changes.
-func New(certPath, keyPath string, log *logger.Log) (*CertReloader, error) {
-	r := &CertReloader{
+func New(certPath, keyPath string, log *logger.Log) (*Client, error) {
+	r := &Client{
 		certPath: certPath,
 		keyPath:  keyPath,
 		log:      log,
@@ -53,43 +55,46 @@ func New(certPath, keyPath string, log *logger.Log) (*CertReloader, error) {
 		}
 	}
 
-	go r.watchLoop()
+	r.loop.Go(r.watchLoop)
 
-	r.log.Info("CertReloader started", "cert", certPath, "key", keyPath)
+	r.log.Info("Started", "cert", certPath, "key", keyPath)
 	return r, nil
 }
 
 // GetCertificate is a tls.Config.GetCertificate callback (server-side).
-func (r *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+func (r *Client) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	p := r.cert.Load()
 	if p == nil {
-		return nil, fmt.Errorf("certreloader: no certificate loaded")
+		return nil, helpers.ErrNoCertificateLoaded
 	}
 	cert := *p
 	return &cert, nil
 }
 
 // GetClientCertificate is a tls.Config.GetClientCertificate callback (client-side).
-func (r *CertReloader) GetClientCertificate(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+func (r *Client) GetClientCertificate(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 	p := r.cert.Load()
 	if p == nil {
-		return nil, fmt.Errorf("certreloader: no certificate loaded")
+		return nil, helpers.ErrNoCertificateLoaded
 	}
 	cert := *p
 	return &cert, nil
 }
 
-// Close stops the file watcher. Safe to call multiple times.
-func (r *CertReloader) Close() error {
+// Close stops the file watcher and waits for the watch loop to exit. Safe to call multiple times.
+func (r *Client) Close() error {
 	var err error
 	r.closeOnce.Do(func() {
 		close(r.done)
 		err = r.watcher.Close()
 	})
+
+	r.loop.Wait()
+
 	return err
 }
 
-func (r *CertReloader) reload() error {
+func (r *Client) reload() error {
 	cert, err := tls.LoadX509KeyPair(r.certPath, r.keyPath)
 	if err != nil {
 		return err
@@ -98,7 +103,7 @@ func (r *CertReloader) reload() error {
 	return nil
 }
 
-func (r *CertReloader) watchLoop() {
+func (r *Client) watchLoop() {
 	// Debounce: after the first relevant event, wait before reloading
 	// so that both cert and key files have time to be written.
 	const debounce = 2 * time.Second
@@ -143,7 +148,7 @@ func (r *CertReloader) watchLoop() {
 	}
 }
 
-func (r *CertReloader) debouncedReload() {
+func (r *Client) debouncedReload() {
 	if err := r.reload(); err != nil {
 		r.log.Error(err, "certreloader reload failed, keeping previous certificate")
 		return

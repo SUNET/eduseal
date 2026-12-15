@@ -2,7 +2,7 @@
 
 set -e
 
-service_names="apigw etcd1 etcd2 etcd3 etcd4 etcd5 sealer_1 sealer_2 validator_1 validator_2"
+service_names="apigw sealer_1 sealer_2 nats1 nats2 nats3"
 
 pki_dir="pki"
 
@@ -13,12 +13,18 @@ default_bits       = 2048
 prompt             = no
 default_md         = sha256
 distinguished_name = dn
+x509_extensions    = v3_ca
 
 [dn]
 C  = SE
 O  = SUNET
 OU = eduSeal_dev_rootCA
 CN = eduSeal_dev_ca
+
+[v3_ca]
+basicConstraints     = critical,CA:TRUE
+keyUsage             = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
 EOF
 
 if [ ! -f ./${pki_dir}/rootCA.key ]; then
@@ -73,12 +79,6 @@ DNS.3 = sealer.eduseal.docker
 EOF
     fi
 
-    if [ ${service_name} = "validator_1" ] || [ ${service_name} = "validator_2" ]; then
-        grpc_dns="validator.eduseal.docker"
-        cat >> ${pki_dir}/${service_name}.ext <<EOF
-DNS.3 = validator.eduseal.docker
-EOF
-    fi
 	ext_generated=1
     fi
 

@@ -84,13 +84,23 @@ type Config struct {
 	ClientCert    string         `json:"client_cert,omitempty" yaml:"client_cert,omitempty"`
 	ClientCertKey string         `json:"client_cert_key,omitempty" yaml:"client_cert_key,omitempty"`
 	PDFSize       string         `json:"pdf_size,omitempty" yaml:"pdf_size,omitempty"`
-	Storm         StormMode      `json:"storm,omitempty" yaml:"storm,omitempty"`
+	Storm         StormMode      `json:"storm" yaml:"storm,omitempty"`
 }
 
 type fetchResponse struct {
 	Data   fetchResponseData `json:"data"`
 	Status string            `json:"status,omitempty"`
 }
+
+// fetchErrorResponse is the body of a failed request, with the reason as the title.
+type fetchErrorResponse struct {
+	Error *struct {
+		Title string `json:"title"`
+	} `json:"error"`
+}
+
+// errSealRejected means that the sealer rejected the document, so fetching it again cannot help.
+var errSealRejected = errors.New("the sealer rejected the pdf")
 
 type fetchResponseData struct {
 	TransactionID string `json:"transaction_id"`
@@ -502,7 +512,15 @@ func (c *Client) fetchSealedPDFWithConfig(attemptNum int) error {
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			// Any other failure may pass, but a rejected document never gets a seal.
+			var failure fetchErrorResponse
+			if err := json.Unmarshal(bodyBytes, &failure); err == nil && failure.Error != nil &&
+				failure.Error.Title != "" && failure.Error.Title != "internal_server_error" {
+				return fmt.Errorf("%w: %s", errSealRejected, failure.Error.Title)
+			}
+
 			time.Sleep(waitTime)
+
 			continue
 		}
 
@@ -754,6 +772,10 @@ func (c *Client) stormUpload(uploadNum int) error {
 		if fetchErr == nil {
 			fmt.Printf("  [Upload #%d] \033[32m✓\033[0m PDF fetched successfully\n", uploadNum)
 			break
+		}
+
+		if errors.Is(fetchErr, errSealRejected) {
+			return fmt.Errorf("upload #%d: %w", uploadNum, fetchErr)
 		}
 
 		if attempt < maxRetries {

@@ -2,9 +2,9 @@ package apiv1
 
 import (
 	"context"
-	"eduseal/internal/apigw/stream"
-	"eduseal/pkg/grpcclient"
-	"eduseal/pkg/kvclient"
+	"eduseal/internal/apigw/queue"
+	"eduseal/internal/apigw/verifier"
+	"eduseal/pkg/kv"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/metric"
 	"eduseal/pkg/model"
@@ -17,25 +17,25 @@ import (
 
 // Client holds the public api object
 type Client struct {
-	cfg        *model.Cfg
-	stream     *stream.Service
-	log        *logger.Log
-	tracer     *trace.Tracer
-	kv         *kvclient.Client
-	metric     *metric.Metric
-	grpcClient *grpcclient.Client
+	cfg      *model.Cfg
+	queue    *queue.Service
+	log      *logger.Log
+	tracer   *trace.Client
+	kv       *kv.Client
+	metric   *metric.Client
+	verifier *verifier.Client
 }
 
 // New creates a new instance of the public api
-func New(ctx context.Context, kv *kvclient.Client, grpcClient *grpcclient.Client, streamService *stream.Service, tracer *trace.Tracer, metric *metric.Metric, cfg *model.Cfg, logger *logger.Log) (*Client, error) {
+func New(ctx context.Context, kvClient *kv.Client, verifier *verifier.Client, queueService *queue.Service, tracer *trace.Client, metric *metric.Client, cfg *model.Cfg, log *logger.Log) (*Client, error) {
 	c := &Client{
-		cfg:        cfg,
-		stream:     streamService,
-		log:        logger,
-		tracer:     tracer,
-		metric:     metric,
-		kv:         kv,
-		grpcClient: grpcClient,
+		cfg:      cfg,
+		queue:    queueService,
+		log:      log.New("apiv1"),
+		tracer:   tracer,
+		metric:   metric,
+		kv:       kvClient,
+		verifier: verifier,
 	}
 
 	c.log.Info("Started")

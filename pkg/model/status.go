@@ -1,72 +1,86 @@
 package model
 
 import (
-	"eduseal/internal/gen/status/v1_status"
 	"fmt"
-	"log"
+	"sync/atomic"
 	"time"
 )
 
-var (
-	//StatusOK status ok
+const (
+	// StatusOK is the status format of a healthy service.
 	StatusOK = "STATUS_OK_%s"
-	// StatusFail status fail
+
+	// StatusFail is the status format of an unhealthy service.
 	StatusFail = "STATUS_FAIL_%s"
 )
 
-// Health contains status for each service
-type Health struct {
-	ServiceName string   `json:"service_name,omitempty"`
-	Probes      []*Probe `json:"probes,omitempty"`
-	Status      string   `json:"status,omitempty"`
-}
+// Build variables, set with -ldflags -X at build time.
+var (
+	BuildVariableGitCommit = "undef"
+	BuildVariableTimestamp = "undef"
+	BuildVariableGoVersion = "undef"
+	BuildVariableGoArch    = "undef"
+	BuildVariableGitBranch = "undef"
+	BuildVersion           = "undef"
+	ServiceName            = "undef"
+)
 
-// Probe type
+// Probe is the result of one dependency check.
 type Probe struct {
 	Name          string    `json:"name,omitempty"`
 	Healthy       bool      `json:"healthy,omitempty"`
 	Message       string    `json:"message,omitempty"`
-	LastCheckedTS time.Time `json:"timestamp,omitempty"`
+	LastCheckedTS time.Time `json:"lastCheckedTS"`
 }
 
-// ProbeStore contains the previous probe result and the next time to check
+// ProbeStore holds the latest probe result. It is safe for concurrent use.
 type ProbeStore struct {
-	NextCheck      time.Time
-	PreviousResult *Probe
+	previous atomic.Pointer[Probe]
 }
 
-// Probes contains probes
-type Probes []*v1_status.StatusProbe
+// Store replaces the latest probe result.
+func (s *ProbeStore) Store(probe *Probe) {
+	s.previous.Store(probe)
+}
 
-var (
-	// BuildVariableGitCommit contains ldflags -X variable git commit hash
-	BuildVariableGitCommit string = "undef"
+// Load returns the latest probe result, or nil if no probe has run yet.
+func (s *ProbeStore) Load() *Probe {
+	return s.previous.Load()
+}
 
-	// BuildVariableTimestamp contains ldsflags -X variable build time
-	BuildVariableTimestamp string = "undef"
+// Probes is a list of probe results.
+type Probes []*Probe
 
-	// BuildVariableGoVersion contains ldsflags -X variable go build version
-	BuildVariableGoVersion string = "undef"
+// BuildVariables describes the running binary.
+type BuildVariables struct {
+	GitCommit   string `json:"git_commit,omitempty"`
+	GitBranch   string `json:"git_branch,omitempty"`
+	Timestamp   string `json:"timestamp,omitempty"`
+	GoVersion   string `json:"go_version,omitempty"`
+	GoArch      string `json:"go_arch,omitempty"`
+	Version     string `json:"version,omitempty"`
+	ServiceName string `json:"service_name,omitempty"`
+}
 
-	// BuildVariableGoArch contains ldsflags -X variable go arch build
-	BuildVariableGoArch string = "undef"
+// StatusData is the body of a status reply.
+type StatusData struct {
+	ServiceName    string          `json:"serviceName,omitempty"`
+	BuildVariables *BuildVariables `json:"build_variables,omitempty"`
+	Probes         []*Probe        `json:"probes,omitempty"`
+	Status         string          `json:"status,omitempty"`
+}
 
-	// BuildVariableGitBranch contains ldsflags -X variable git branch
-	BuildVariableGitBranch string = "undef"
+// StatusReply is the reply of the health endpoint.
+type StatusReply struct {
+	Data *StatusData `json:"data,omitempty"`
+}
 
-	// BuildVersion contains ldsflags -X variable build version
-	BuildVersion string = "undef"
-
-	// ServiceName contains ldsflags -X variable service name
-	ServiceName string = "undef"
-)
-
-// Check checks the status of each status, return the first that does not pass.
-func (probes Probes) Check(serviceName string) *v1_status.StatusReply {
-	health := &v1_status.StatusReply{
-		Data: &v1_status.StatusReply_Data{
+// Check reports the service as failed if any probe is missing or unhealthy.
+func (probes Probes) Check(serviceName string) *StatusReply {
+	reply := &StatusReply{
+		Data: &StatusData{
 			ServiceName: serviceName,
-			BuildVariables: &v1_status.BuildVariables{
+			BuildVariables: &BuildVariables{
 				GitCommit:   BuildVariableGitCommit,
 				GitBranch:   BuildVariableGitBranch,
 				Timestamp:   BuildVariableTimestamp,
@@ -75,22 +89,20 @@ func (probes Probes) Check(serviceName string) *v1_status.StatusReply {
 				Version:     BuildVersion,
 				ServiceName: ServiceName,
 			},
-			Probes: []*v1_status.StatusProbe{},
+			Probes: []*Probe{},
 			Status: fmt.Sprintf(StatusOK, serviceName),
 		},
 	}
 
-	if probes == nil {
-		log.Println("probe is nil")
-		return health
-	}
-
 	for _, probe := range probes {
-		if !probe.Healthy {
-			health.Data.Status = fmt.Sprintf(StatusFail, serviceName)
+		if probe == nil || !probe.Healthy {
+			reply.Data.Status = fmt.Sprintf(StatusFail, serviceName)
 		}
-		health.Data.Probes = append(health.Data.Probes, probe)
+
+		if probe != nil {
+			reply.Data.Probes = append(reply.Data.Probes, probe)
+		}
 	}
 
-	return health
+	return reply
 }

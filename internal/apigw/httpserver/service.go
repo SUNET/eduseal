@@ -27,15 +27,15 @@ type Service struct {
 	server       *http.Server
 	apiv1        Apiv1
 	gin          *gin.Engine
-	tracer       *trace.Tracer
-	certReloader *certreloader.CertReloader
+	tracer       *trace.Client
+	certReloader *certreloader.Client
 }
 
 // New creates a new httpserver service
-func New(ctx context.Context, config *model.Cfg, api *apiv1.Client, tracer *trace.Tracer, log *logger.Log) (*Service, error) {
+func New(ctx context.Context, config *model.Cfg, api *apiv1.Client, tracer *trace.Client, log *logger.Log) (*Service, error) {
 	s := &Service{
 		config: config,
-		logger: log,
+		logger: log.New("httpserver"),
 		apiv1:  api,
 		tracer: tracer,
 		server: &http.Server{

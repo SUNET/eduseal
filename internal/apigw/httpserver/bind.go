@@ -34,8 +34,8 @@ func (s *Service) bindRequestQuery(ctx context.Context, c *gin.Context, v any) e
 
 	refV := reflect.ValueOf(v).Elem()
 	refT := reflect.ValueOf(v).Elem().Type()
-	for i := 0; i < refT.NumField(); i++ {
-		field := refT.Field(i)
+	for field := range refT.Fields() {
+		field := field
 		fieldType := field.Type
 		fieldKey := field.Tag.Get("form")
 		if fieldKey == "" {
