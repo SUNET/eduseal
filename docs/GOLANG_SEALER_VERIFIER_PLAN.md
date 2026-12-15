@@ -91,7 +91,7 @@ Errors come from `pkg/helpers`. Errors about the pdf itself are sent to the call
 1. Decode `data` as base64, in the standard or the URL-safe alphabet (apigw validates standard base64 and forwards it unchanged). Error: `helpers.ErrNotBase64`.
 2. Parse the PDF. Error: `helpers.ErrInvalidPDF`.
 3. If the trailer has `/Encrypt`, return `helpers.ErrEncryptedPDF`. Without an `/Info` dictionary, return `helpers.ErrNoInfoDictionary`.
-3b. If the pdf already holds a signature, return `helpers.ErrAlreadySigned`: a second signature leaves the first one without full coverage, so the document would not validate.
+3b. If the pdf already holds a signature, return `helpers.ErrAlreadySigned`: a second signature leaves the first one without full coverage, so the document would not validate. The check looks at the field tree of the file and at the field tree of every earlier revision that wrote a `/ByteRange`, because an update can drop a signed field and leave the signature in an earlier revision, where the verifier still finds and counts it. A file with one revision, or with no `/ByteRange`, costs one pass over the bytes.
 4. Set the keyword `transaction_id:<id>`.
 5. Create the signer from `cert_label` and `key_label`, with raw-mechanism semantics (`CKM_RSA_PKCS` over a DigestInfo built in Go). Embed the signer certificate only.
 6. Sign incrementally with `adbe.pkcs7.detached`, SHA-256 and the `metadata.*` values. The field is named `Signature 1` by `pdfsign`.

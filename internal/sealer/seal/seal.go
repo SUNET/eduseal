@@ -90,6 +90,13 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", helpers.ErrAlreadySigned
 	}
 
+	// An update can drop a signed field from the field tree and leave the signature in an earlier revision. The
+	// field tree then shows no signature, but the verifier finds the old one there and counts it, so a seal on
+	// this file would not be intact.
+	if signedEarlier(pdfBytes) {
+		return "", helpers.ErrAlreadySigned
+	}
+
 	inUse := inUseObjects(reader)
 
 	// SetInfo writes /Keywords in the same revision as the signature, so the signature covers it.
@@ -217,6 +224,48 @@ func hasSignature(doc *pdfsign.Document) (bool, error) {
 	}
 
 	return signature != nil, nil
+}
+
+var (
+	eofMarker      = []byte("%%EOF")
+	byteRangeToken = []byte("/ByteRange")
+)
+
+// signedEarlier reports whether an earlier revision of the file holds a signature in its field tree. A revision
+// ends at a %%EOF marker. Only a revision that wrote a /ByteRange can hold a signature, so the others are not opened,
+// and a file of one revision, or with no /ByteRange, costs one pass over the bytes. A revision that does not read as
+// a document holds nothing, as it does for the verifier, and so does one whose text only mentions /ByteRange.
+func signedEarlier(pdfBytes []byte) bool {
+	// The last revision is the file itself, which the caller has checked. Line ends after its marker are not part of it.
+	last := len(bytes.TrimRight(pdfBytes, "\r\n"))
+
+	start := 0
+
+	for start < len(pdfBytes) {
+		marker := bytes.Index(pdfBytes[start:], eofMarker)
+		if marker < 0 {
+			return false
+		}
+
+		end := start + marker + len(eofMarker)
+		wroteSignature := bytes.Contains(pdfBytes[start:end], byteRangeToken)
+		start = end
+
+		if !wroteSignature || end >= last {
+			continue
+		}
+
+		doc, err := pdfsign.Open(bytes.NewReader(pdfBytes[:end]), int64(end))
+		if err != nil {
+			continue
+		}
+
+		if found, err := hasSignature(doc); err == nil && found {
+			return true
+		}
+	}
+
+	return false
 }
 
 // skipRevocation embeds no OCSP or CRL data, so sealing makes no network calls.
