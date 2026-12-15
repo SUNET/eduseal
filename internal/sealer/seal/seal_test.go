@@ -427,6 +427,34 @@ func TestSeal(t *testing.T) {
 		assert.ErrorIs(t, err, helpers.ErrInvalidPDF)
 	})
 
+	t.Run("a page tree that refers to itself is answered, not followed", func(t *testing.T) {
+		// The pages object lists itself as its only kid. pdfsign used to loop in Open, and then to overflow the
+		// stack in Write, which ends the process and cannot be recovered. The replacement keeps the length of the
+		// text, so the cross-reference offsets stay right.
+		raw := bytes.Replace(classicPDF(0, "cycle"), []byte("/Kids [ 3 0 R ]"), []byte("/Kids [ 2 0 R ]"), 1)
+		require.Contains(t, string(raw), "/Kids [ 2 0 R ]")
+
+		type result struct {
+			out string
+			err error
+		}
+
+		done := make(chan result, 1)
+
+		go func() {
+			out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+			done <- result{out: out, err: err}
+		}()
+
+		select {
+		case got := <-done:
+			assert.Error(t, got.err)
+			assert.Empty(t, got.out)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Seal did not return for a page tree that refers to itself")
+		}
+	})
+
 	t.Run("truncated pdf is rejected without panic", func(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join("testdata", "plain.pdf"))
 		require.NoError(t, err)
