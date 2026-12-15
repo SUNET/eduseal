@@ -10,6 +10,7 @@ import (
 	"eduseal/pkg/helpers"
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -24,7 +25,6 @@ import (
 
 	"github.com/digitorus/pdf"
 	"github.com/digitorus/pdfsign"
-	"github.com/digitorus/pdfsign/verify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,6 +36,22 @@ type staticProvider struct {
 
 func (p staticProvider) Signer() (crypto.Signer, *x509.Certificate, error) {
 	return p.key, p.cert, nil
+}
+
+var documentSigningEKU = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 36}
+
+// verifySealed verifies a sealed pdf with the fluent API of pdfsign. The test certificate signs for itself, so it is
+// trusted as its own root. Valid is true only when the signature holds and no validation error is left.
+func verifySealed(t *testing.T, sealed []byte) []pdfsign.SignatureVerifyResult {
+	t.Helper()
+
+	doc, err := pdfsign.Open(bytes.NewReader(sealed), int64(len(sealed)))
+	require.NoError(t, err)
+
+	result := doc.Verify().TrustSelfSigned(true)
+	require.NoError(t, result.Err())
+
+	return result.Signatures()
 }
 
 func newTestClient(t *testing.T) *Client {
@@ -50,6 +66,8 @@ func newTestClient(t *testing.T) *Client {
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageContentCommitment,
+		// The Document Signing EKU of RFC 9336, which the verification of pdfsign requires. Go has no constant for it.
+		UnknownExtKeyUsage: []asn1.ObjectIdentifier{documentSigningEKU},
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -304,10 +322,9 @@ func TestSealTrailers(t *testing.T) {
 			sealed, err := base64.StdEncoding.DecodeString(out)
 			require.NoError(t, err)
 
-			resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
-			require.NoError(t, err)
-			require.Len(t, resp.Signers, 1)
-			assert.True(t, resp.Signers[0].ValidSignature)
+			signatures := verifySealed(t, sealed)
+			require.Len(t, signatures, 1)
+			assert.True(t, signatures[0].Valid, "%v", signatures[0].Errors)
 		})
 	}
 }
@@ -411,11 +428,10 @@ func TestSeal(t *testing.T) {
 		assert.Equal(t, "transaction_id:abc-123", info.Key("Keywords").Text())
 		assert.Equal(t, "spike", info.Key("Title").Text())
 
-		resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
-		require.NoError(t, err)
-		require.Len(t, resp.Signers, 1)
-		assert.True(t, resp.Signers[0].ValidSignature)
-		assert.Equal(t, "eduSeal", resp.Signers[0].Name)
+		signatures := verifySealed(t, sealed)
+		require.Len(t, signatures, 1)
+		assert.True(t, signatures[0].Valid, "%v", signatures[0].Errors)
+		assert.Equal(t, "eduSeal", signatures[0].SignerName)
 	})
 
 	t.Run("encrypted pdf is rejected", func(t *testing.T) {
@@ -468,10 +484,9 @@ func TestSeal(t *testing.T) {
 		sealed, err := base64.StdEncoding.DecodeString(out)
 		require.NoError(t, err)
 
-		resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
-		require.NoError(t, err)
-		require.Len(t, resp.Signers, 1)
-		assert.True(t, resp.Signers[0].ValidSignature)
+		signatures := verifySealed(t, sealed)
+		require.Len(t, signatures, 1)
+		assert.True(t, signatures[0].Valid, "%v", signatures[0].Errors)
 	})
 
 	t.Run("pdf that contains the signature placeholder text is sealed without touching it", func(t *testing.T) {
@@ -488,10 +503,9 @@ func TestSeal(t *testing.T) {
 
 		assert.True(t, bytes.HasPrefix(sealed, raw), "the seal must only append to the input")
 
-		resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
-		require.NoError(t, err)
-		require.Len(t, resp.Signers, 1)
-		assert.True(t, resp.Signers[0].ValidSignature)
+		signatures := verifySealed(t, sealed)
+		require.Len(t, signatures, 1)
+		assert.True(t, signatures[0].Valid, "%v", signatures[0].Errors)
 	})
 
 	t.Run("info dictionary with generation 1 is updated as generation 1", func(t *testing.T) {
@@ -529,10 +543,9 @@ func TestSeal(t *testing.T) {
 
 		assert.True(t, bytes.HasPrefix(sealed, raw), "the seal must only append to the input")
 
-		resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
-		require.NoError(t, err)
-		require.Len(t, resp.Signers, 1)
-		assert.True(t, resp.Signers[0].ValidSignature)
+		signatures := verifySealed(t, sealed)
+		require.Len(t, signatures, 1)
+		assert.True(t, signatures[0].Valid, "%v", signatures[0].Errors)
 	})
 
 	t.Run("standard and URL-safe base64 give the same seal input", func(t *testing.T) {
@@ -554,10 +567,9 @@ func TestSeal(t *testing.T) {
 
 			assert.True(t, bytes.HasPrefix(sealed, raw), name)
 
-			resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
-			require.NoError(t, err, name)
-			require.Len(t, resp.Signers, 1, name)
-			assert.True(t, resp.Signers[0].ValidSignature, name)
+			signatures := verifySealed(t, sealed)
+			require.Len(t, signatures, 1, name)
+			assert.True(t, signatures[0].Valid, "%s: %v", name, signatures[0].Errors)
 		}
 	})
 
