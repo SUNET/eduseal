@@ -571,6 +571,27 @@ func TestSeal(t *testing.T) {
 		assert.ErrorIs(t, err, helpers.ErrInvalidPDF)
 	})
 
+	t.Run("an /Info that is not a dictionary is rejected as no_info_dictionary", func(t *testing.T) {
+		// The trailer points at an object, so the object number test passes. The update cannot rewrite it, and used to
+		// fail as seal_failed, which is retried and never answered.
+		pages := "<< /Type /Pages /Count 1 /Kids [ 3 0 R ] >>"
+		page := "<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R /Resources << >> >>"
+
+		for name, info := range map[string]string{
+			"string":  "(just a string)",
+			"integer": "42",
+			"array":   "[ 1 2 3 ]",
+			"null":    "null",
+		} {
+			t.Run(name, func(t *testing.T) {
+				raw := objectsPDF("<< /Type /Catalog /Pages 2 0 R >>", pages, page, info)
+
+				_, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+				assert.ErrorIs(t, err, helpers.ErrNoInfoDictionary)
+			})
+		}
+	})
+
 	t.Run("a page tree that refers to itself is answered, not followed", func(t *testing.T) {
 		// The pages object lists itself as its only kid. pdfsign used to loop in Open, and then to overflow the
 		// stack in Write, which ends the process and cannot be recovered. The replacement keeps the length of the

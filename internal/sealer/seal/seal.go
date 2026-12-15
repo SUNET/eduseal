@@ -76,7 +76,10 @@ func (c *Client) Seal(transactionID, data string) (string, error) {
 		return "", helpers.ErrEncryptedPDF
 	}
 
-	if reader.Trailer().Key("Info").GetPtr().GetID() == 0 {
+	// The update rewrites /Info as an object of its own, so it must be an indirect dictionary. A reference to a string,
+	// a number, an array or null passes the object number test, and would fail later as seal_failed, which is retried.
+	info := reader.Trailer().Key("Info")
+	if info.GetPtr().GetID() == 0 || info.Kind() != pdf.Dict {
 		return "", helpers.ErrNoInfoDictionary
 	}
 
