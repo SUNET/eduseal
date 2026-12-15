@@ -183,7 +183,21 @@ func TestHandle(t *testing.T) {
 		assert.True(t, msg.naked)
 		assert.False(t, msg.acked)
 		assert.Empty(t, js.published)
-		assert.Equal(t, 2, session.reopened)
+		assert.Equal(t, 3, session.reopened, "after each attempt, the last one too")
+	})
+
+	t.Run("with one attempt a failed seal still reopens the session for the next delivery", func(t *testing.T) {
+		sealer, session := &fakeSealer{failed: 99}, &fakeSession{}
+		service := newService(sealer, session)
+		service.cfg.Sealer.SealRetry.MaxRetries = 1
+		msg, js := newMsg(t), &fakePublisher{}
+
+		require.NoError(t, service.handle(t.Context(), js, msg))
+
+		assert.Equal(t, 1, sealer.calls)
+		assert.Equal(t, 1, session.reopened)
+		assert.True(t, msg.naked)
+		assert.Empty(t, js.published)
 	})
 
 	t.Run("a pdf that cannot be sealed is answered with its error, once", func(t *testing.T) {
@@ -442,6 +456,52 @@ func TestHeartbeatInterval(t *testing.T) {
 	t.Run("unknown deadline uses the default", func(t *testing.T) {
 		assert.Equal(t, defaultHeartbeat, heartbeatInterval(nil))
 		assert.Equal(t, defaultHeartbeat, heartbeatInterval(info(0)))
+	})
+}
+
+func TestDrainConn(t *testing.T) {
+	t.Run("returns only when the connection is closed", func(t *testing.T) {
+		var closed atomic.Bool
+
+		drained := make(chan struct{})
+		done := make(chan error, 1)
+
+		go func() {
+			done <- drainConn(t.Context(), func() error { close(drained); return nil }, closed.Load)
+		}()
+
+		<-drained
+
+		// The drain was started and the connection is still draining: the wait goes on.
+		select {
+		case err := <-done:
+			t.Fatalf("returned while the connection was still draining: %v", err)
+		case <-time.After(5 * drainPoll):
+		}
+
+		closed.Store(true)
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not return after the connection closed")
+		}
+	})
+
+	t.Run("gives up when ctx ends", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+
+		err := drainConn(ctx, func() error { return nil }, func() bool { return false })
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("a drain that cannot start is an error", func(t *testing.T) {
+		err := drainConn(t.Context(), func() error { return nats.ErrConnectionClosed }, func() bool { return true })
+
+		require.ErrorIs(t, err, nats.ErrConnectionClosed)
 	})
 }
 

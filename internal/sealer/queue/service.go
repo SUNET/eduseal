@@ -110,9 +110,9 @@ func New(ctx context.Context, cfg *model.Cfg, sealer Sealer, session Session, ba
 	return s, nil
 }
 
-// Close waits for the seal in progress, then drains the NATS connection and stops the certificate reloader.
-// The caller must not close the HSM before Close returns. A message fetched after Close is nacked, not sealed.
-// If ctx ends first, Close returns an error and leaves the connection open.
+// Close waits for the seal in progress, then drains the NATS connection until it is closed, and stops the
+// certificate reloader. The caller must not close the HSM before Close returns. A message fetched after Close is
+// nacked, not sealed. If ctx ends first, Close returns an error and the connection is left draining.
 func (s *Service) Close(ctx context.Context) error {
 	defer s.markHealth(false)
 
@@ -144,8 +144,29 @@ func (s *Service) Close(ctx context.Context) error {
 
 	defer s.closeReloader()
 
-	if err := s.conn.Drain(); err != nil {
+	return drainConn(ctx, s.conn.Drain, s.conn.IsClosed)
+}
+
+// drainPoll is how often drainConn looks at the connection while it drains.
+const drainPoll = 20 * time.Millisecond
+
+// drainConn starts the drain and waits until the connection is closed. Drain only starts the drain, which goes on in
+// the background, so a process that exits when Drain returns can lose the acknowledgement of the last request. That
+// request is then delivered again after the restart. The wait ends when ctx does.
+func drainConn(ctx context.Context, drain func() error, isClosed func() bool) error {
+	if err := drain(); err != nil {
 		return fmt.Errorf("nats drain: %w", err)
+	}
+
+	ticker := time.NewTicker(drainPoll)
+	defer ticker.Stop()
+
+	for !isClosed() {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for nats drain: %w", ctx.Err())
+		case <-ticker.C:
+		}
 	}
 
 	return nil
@@ -304,11 +325,15 @@ func (s *Service) handle(ctx context.Context, js publisher, msg jetstream.Msg) e
 
 		s.log.Info("Seal attempt failed", "attempt", attempt, "error", sealErr.Error(), "msg_id", msgID)
 
-		if helpers.InputError(sealErr) != nil || attempt == retry.MaxRetries {
+		if helpers.InputError(sealErr) != nil {
 			break
 		}
 
-		time.Sleep(retry.Delay())
+		// The session may be dead. It is reopened before the next attempt, and after the last one too, so that the
+		// next delivery does not start on a dead session. With one attempt there is no other chance to recover.
+		if attempt < retry.MaxRetries {
+			time.Sleep(retry.Delay())
+		}
 
 		if err := s.session.Reopen(); err != nil {
 			s.log.Error(err, "pkcs11 session re-init failed", "msg_id", msgID)
