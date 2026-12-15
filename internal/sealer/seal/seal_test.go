@@ -11,10 +11,13 @@ import (
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -114,6 +117,109 @@ func classicPDF(infoGeneration int, subject string) []byte {
 	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /Info 4 %d R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, infoGeneration, xref)
 
 	return buf.Bytes()
+}
+
+// objectsPDF builds a pdf with a classic xref table from the given objects, numbered from 1. Object 1 is the catalog
+// and object 4 is the /Info dictionary.
+func objectsPDF(objects ...string) []byte {
+	var buf bytes.Buffer
+
+	buf.WriteString("%PDF-1.4\n")
+
+	offsets := make([]int, len(objects))
+
+	for i, body := range objects {
+		offsets[i] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", i+1, body)
+	}
+
+	xref := buf.Len()
+
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+
+	for _, offset := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offset)
+	}
+
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /Info 4 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+
+	return buf.Bytes()
+}
+
+var startxrefPattern = regexp.MustCompile(`startxref\s+(\d+)\s+%%EOF\s*$`)
+
+// previousXref returns the offset that the last startxref of pdfBytes names.
+func previousXref(t *testing.T, pdfBytes []byte) int {
+	t.Helper()
+
+	match := startxrefPattern.FindSubmatch(pdfBytes)
+	require.NotNil(t, match, "the pdf has no startxref")
+
+	offset, err := strconv.Atoi(string(match[1]))
+	require.NoError(t, err)
+
+	return offset
+}
+
+// dropSignatureField appends an update, with a cross-reference stream as the seal of this package writes, whose catalog
+// has no /AcroForm. The signature stays in the earlier revision, and no field tree reaches it.
+func dropSignatureField(t *testing.T, signed []byte) []byte {
+	t.Helper()
+
+	reader, err := pdf.NewReader(bytes.NewReader(signed), int64(len(signed)))
+	require.NoError(t, err)
+
+	trailer := reader.Trailer()
+	root := trailer.Key("Root")
+	rootPtr := root.GetPtr()
+	pagesPtr := root.Key("Pages").GetPtr()
+	infoPtr := trailer.Key("Info").GetPtr()
+	xrefStreamID := len(reader.Xref())
+
+	var out bytes.Buffer
+
+	out.Write(signed)
+
+	catalogOffset := out.Len()
+	fmt.Fprintf(&out, "%d %d obj\n<< /Type /Catalog /Pages %d %d R >>\nendobj\n", rootPtr.GetID(), rootPtr.GetGen(), pagesPtr.GetID(), pagesPtr.GetGen())
+
+	streamOffset := out.Len()
+
+	entry := func(offset int) []byte {
+		b := make([]byte, 6)
+		b[0] = 1
+		binary.BigEndian.PutUint32(b[1:5], uint32(offset))
+
+		return b
+	}
+
+	data := append(entry(catalogOffset), entry(streamOffset)...)
+
+	fmt.Fprintf(&out, "%d 0 obj\n<< /Type /XRef /Length %d /W [ 1 4 1 ] /Prev %d /Size %d /Index [ %d 1 %d 1 ] /Root %d %d R /Info %d %d R >>\nstream\n",
+		xrefStreamID, len(data), previousXref(t, signed), xrefStreamID+1, rootPtr.GetID(), xrefStreamID, rootPtr.GetID(), rootPtr.GetGen(), infoPtr.GetID(), infoPtr.GetGen())
+	out.Write(data)
+	fmt.Fprintf(&out, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", streamOffset)
+
+	return out.Bytes()
+}
+
+// updateInfo appends a second revision, with a classic cross-reference section, that replaces the /Info dictionary
+// (object 4 of classicPDF) with a new /Title.
+func updateInfo(t *testing.T, base []byte) []byte {
+	t.Helper()
+
+	var out bytes.Buffer
+
+	out.Write(base)
+
+	offset := out.Len()
+	out.WriteString("4 0 obj\n<< /Title (second revision) >>\nendobj\n")
+
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n4 1\n%010d 00000 n \n", offset)
+	fmt.Fprintf(&out, "trailer\n<< /Size 5 /Root 1 0 R /Info 4 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", previousXref(t, base), xref)
+
+	return out.Bytes()
 }
 
 // trailerPDF builds a one page pdf with a classic xref table whose trailer dictionary is the given text, with the
@@ -330,6 +436,44 @@ func TestSeal(t *testing.T) {
 		assert.ErrorIs(t, err, helpers.ErrAlreadySigned)
 	})
 
+	t.Run("a signature that an update removed from the field tree is still found", func(t *testing.T) {
+		out, err := client.Seal("abc-123", loadFixture(t, "plain.pdf"))
+		require.NoError(t, err)
+
+		signed, err := base64.StdEncoding.DecodeString(out)
+		require.NoError(t, err)
+
+		updated := dropSignatureField(t, signed)
+
+		// The update is a document of its own: no field tree reaches the signature any more.
+		doc, err := pdfsign.Open(bytes.NewReader(updated), int64(len(updated)))
+		require.NoError(t, err)
+
+		now, err := hasSignature(doc)
+		require.NoError(t, err)
+		require.False(t, now, "the field tree of the updated file must not reach the signature")
+
+		_, err = client.Seal("abc-124", base64.URLEncoding.EncodeToString(updated))
+		assert.ErrorIs(t, err, helpers.ErrAlreadySigned)
+	})
+
+	t.Run("an earlier revision that only mentions /ByteRange does not stop the seal", func(t *testing.T) {
+		// The first revision holds the text of a byte range in a string, and no signature.
+		raw := updateInfo(t, classicPDF(0, "the text /ByteRange [ 0 1 2 3 ]"))
+		require.Equal(t, 2, strings.Count(string(raw), "%%EOF"))
+
+		out, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+		require.NoError(t, err)
+
+		sealed, err := base64.StdEncoding.DecodeString(out)
+		require.NoError(t, err)
+
+		resp, err := verify.Verify(bytes.NewReader(sealed), int64(len(sealed)))
+		require.NoError(t, err)
+		require.Len(t, resp.Signers, 1)
+		assert.True(t, resp.Signers[0].ValidSignature)
+	})
+
 	t.Run("pdf that contains the signature placeholder text is sealed without touching it", func(t *testing.T) {
 		// The text of the byte range and contents placeholders, with more zeros than any signature needs.
 		// pdfsign used to find this text before its own placeholders and write the signature over it.
@@ -453,6 +597,45 @@ func TestSeal(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("Seal did not return for a page tree that refers to itself")
 		}
+	})
+
+	t.Run("a metadata dictionary that refers to itself is answered, not followed", func(t *testing.T) {
+		// pdfsign copies the /Info dictionary and the catalog into the update. A value that carries the number of the
+		// object being copied is taken as a direct value, so an entry that points back at that object used to be
+		// expanded without end, until the stack overflowed. That is a fatal error: it ends the process, and recover
+		// cannot catch it.
+		pages := "<< /Type /Pages /Count 1 /Kids [ 3 0 R ] >>"
+		page := "<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R /Resources << >> >>"
+
+		cases := map[string][]byte{
+			"info entry":    objectsPDF("<< /Type /Catalog /Pages 2 0 R >>", pages, page, "<< /Title 4 0 R /Author (a) >>"),
+			"info array":    objectsPDF("<< /Type /Catalog /Pages 2 0 R >>", pages, page, "<< /Title (t) /List [ 4 0 R ] >>"),
+			"catalog entry": objectsPDF("<< /Type /Catalog /Pages 2 0 R /Names 1 0 R >>", pages, page, "<< /Title (t) >>"),
+		}
+
+		for name, raw := range cases {
+			t.Run(name, func(t *testing.T) {
+				done := make(chan error, 1)
+
+				go func() {
+					_, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(raw))
+					done <- err
+				}()
+
+				select {
+				case err := <-done:
+					assert.Error(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("Seal did not return")
+				}
+			})
+		}
+
+		// The same documents without the reference are sealed, so the test does not pass for another reason.
+		clean := objectsPDF("<< /Type /Catalog /Pages 2 0 R >>", pages, page, "<< /Title (t) /Author (a) >>")
+
+		_, err := client.Seal("abc-123", base64.URLEncoding.EncodeToString(clean))
+		assert.NoError(t, err)
 	})
 
 	t.Run("truncated pdf is rejected without panic", func(t *testing.T) {
