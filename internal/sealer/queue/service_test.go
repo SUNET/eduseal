@@ -459,52 +459,6 @@ func TestHeartbeatInterval(t *testing.T) {
 	})
 }
 
-func TestDrainConn(t *testing.T) {
-	t.Run("returns only when the connection is closed", func(t *testing.T) {
-		var closed atomic.Bool
-
-		drained := make(chan struct{})
-		done := make(chan error, 1)
-
-		go func() {
-			done <- drainConn(t.Context(), func() error { close(drained); return nil }, closed.Load)
-		}()
-
-		<-drained
-
-		// The drain was started and the connection is still draining: the wait goes on.
-		select {
-		case err := <-done:
-			t.Fatalf("returned while the connection was still draining: %v", err)
-		case <-time.After(5 * drainPoll):
-		}
-
-		closed.Store(true)
-
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-		case <-time.After(2 * time.Second):
-			t.Fatal("did not return after the connection closed")
-		}
-	})
-
-	t.Run("gives up when ctx ends", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-		defer cancel()
-
-		err := drainConn(ctx, func() error { return nil }, func() bool { return false })
-
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-	})
-
-	t.Run("a drain that cannot start is an error", func(t *testing.T) {
-		err := drainConn(t.Context(), func() error { return nats.ErrConnectionClosed }, func() bool { return true })
-
-		require.ErrorIs(t, err, nats.ErrConnectionClosed)
-	})
-}
-
 func TestClose(t *testing.T) {
 	t.Run("waits for the seal in progress and gives up when ctx ends", func(t *testing.T) {
 		service := newService(&fakeSealer{}, &fakeSession{})

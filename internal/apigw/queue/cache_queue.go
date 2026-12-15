@@ -6,6 +6,7 @@ import (
 	"eduseal/pkg/model"
 	"eduseal/pkg/trace"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -114,7 +115,24 @@ func (q *cacheQueue) nak(msg jetstream.Msg) {
 	}
 }
 
-func (q *cacheQueue) close() {
-	q.consumerContext.Stop()
+// close stops the consumer from taking new messages and waits until the callback of every message that it has
+// already taken is done, or until ctx ends. Stop would throw the buffered messages away and not wait for the callback
+// that is running, so the acknowledgement of a document that is being saved could be lost. Each message that is
+// thrown away has also been delivered once, and a message is delivered a limited number of times.
+func (q *cacheQueue) close(ctx context.Context) error {
 	q.log.Debug("Closing")
+
+	return drainConsumer(ctx, q.consumerContext)
+}
+
+// drainConsumer drains the consumer and waits for it to be closed, which is when its callbacks are done.
+func drainConsumer(ctx context.Context, consumer jetstream.ConsumeContext) error {
+	consumer.Drain()
+
+	select {
+	case <-consumer.Closed():
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for the cache consumer: %w", ctx.Err())
+	}
 }

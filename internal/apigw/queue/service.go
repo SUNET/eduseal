@@ -10,6 +10,7 @@ import (
 	"eduseal/pkg/logger"
 	"eduseal/pkg/model"
 	"eduseal/pkg/trace"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -173,17 +174,30 @@ func (s *Service) closeCertReloader() {
 	}
 }
 
-// Close closes the queue service
-func (s *Service) Close(_ context.Context) error {
+// Close closes the queue service. It waits until the cache consumer has finished the callbacks that it started and
+// the NATS connection is closed, or until ctx ends, because the caller closes the key-value store after it. A
+// callback that is still saving a document would fail, and its acknowledgement would be lost. If ctx ends first, Close
+// returns an error and the connection is closed without waiting.
+func (s *Service) Close(ctx context.Context) error {
 	s.statusTick.Stop()
 
+	var errs []error
+
 	if s.Cache != nil {
-		s.Cache.close()
+		if err := s.Cache.close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// The connection is drained after the consumer, which needs it to acknowledge its last messages.
+	if err := helpers.DrainConn(ctx, s.conn.Drain, s.conn.IsClosed); err != nil {
+		s.conn.Close()
+
+		errs = append(errs, err)
 	}
 
 	s.closeCertReloader()
-	s.conn.Close()
 	s.log.Info("Closed")
 
-	return nil
+	return errors.Join(errs...)
 }
