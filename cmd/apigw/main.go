@@ -48,10 +48,21 @@ func main() {
 		panic(err)
 	}
 
-	pdfVerifier, err := verifier.New(cfg.APIGW.Verifier.ValidationCertificatesPath, serviceName, cfg.APIGW.Verifier.MaxConcurrent, log)
+	var verifierOptions []verifier.Option
+
+	if revocation := cfg.APIGW.Verifier.Revocation; revocation.Enabled {
+		verifierOptions = append(verifierOptions, verifier.WithRevocation(
+			time.Duration(revocation.PollInterval)*time.Second,
+			time.Duration(revocation.MaxAge)*time.Second,
+		))
+	}
+
+	pdfVerifier, err := verifier.New(cfg.APIGW.Verifier.ValidationCertificatesPath, serviceName, cfg.APIGW.Verifier.MaxConcurrent, log, verifierOptions...)
 	if err != nil {
 		panic(err)
 	}
+
+	services["verifier"] = pdfVerifier
 
 	kvClient, err := kv.New(ctx, cfg, tracer, log)
 	services["kv"] = kvClient

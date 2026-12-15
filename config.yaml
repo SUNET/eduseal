@@ -45,6 +45,10 @@ apigw:
       root_ca_path: /etc/ssl/certs/eduseal_root_CA.crt
   verifier:
     validation_certificates_path: /validation_roots
+    revocation:
+      enabled: false
+      poll_interval: 900
+      max_age: 86400
 
   jwt_auth:
     enabled: false

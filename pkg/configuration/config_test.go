@@ -113,6 +113,36 @@ func TestNew(t *testing.T) {
 		assert.Zero(t, cfg.Sealer.SealRetry.Delay())
 	})
 
+	t.Run("revocation is off by default and has a poll interval and a maximum age", func(t *testing.T) {
+		writeConfig(t, commonYAML+apigwYAML)
+
+		cfg, err := New(APIGW, log)
+		require.NoError(t, err)
+
+		assert.False(t, cfg.APIGW.Verifier.Revocation.Enabled)
+		assert.Equal(t, 900, cfg.APIGW.Verifier.Revocation.PollInterval)
+		assert.Equal(t, 86400, cfg.APIGW.Verifier.Revocation.MaxAge)
+	})
+
+	t.Run("a partly set revocation section keeps the other defaults", func(t *testing.T) {
+		writeConfig(t, commonYAML+apigwYAML+"    revocation:\n      enabled: true\n      poll_interval: 60\n")
+
+		cfg, err := New(APIGW, log)
+		require.NoError(t, err)
+
+		assert.True(t, cfg.APIGW.Verifier.Revocation.Enabled)
+		assert.Equal(t, 60, cfg.APIGW.Verifier.Revocation.PollInterval)
+		assert.Equal(t, 86400, cfg.APIGW.Verifier.Revocation.MaxAge)
+	})
+
+	t.Run("a maximum age shorter than the poll interval is refused", func(t *testing.T) {
+		// Every answer would be too old before the next poll could renew it.
+		writeConfig(t, commonYAML+apigwYAML+"    revocation:\n      enabled: true\n      poll_interval: 600\n      max_age: 60\n")
+
+		_, err := New(APIGW, log)
+		require.Error(t, err)
+	})
+
 	t.Run("tracing and metric are enabled unless the file says otherwise", func(t *testing.T) {
 		writeConfig(t, commonYAML+sealerYAML)
 

@@ -66,10 +66,21 @@ type KV struct {
 	TLS      TLS      `yaml:"tls" validate:"omitempty"`
 }
 
+// Revocation configures the revocation check of the sealing certificate. The verifier never waits for the network:
+// it reads OCSP responses and CRLs from a cache that a background poller keeps fresh, and it only polls the addresses
+// of certificates that chain to the trusted roots. PollInterval and MaxAge are in seconds. Data older than MaxAge is
+// not used, and the check then soft-fails as if the certificate had no revocation data.
+type Revocation struct {
+	Enabled      bool `yaml:"enabled"`
+	PollInterval int  `yaml:"poll_interval" validate:"min=1" default:"900"`
+	MaxAge       int  `yaml:"max_age" validate:"min=1,gtefield=PollInterval" default:"86400"`
+}
+
 // Verifier holds the in-process PDF verifier configuration
 type Verifier struct {
-	ValidationCertificatesPath string `yaml:"validation_certificates_path" default:"/validation_roots"`
-	MaxConcurrent              int    `yaml:"max_concurrent" validate:"min=1" default:"8"`
+	ValidationCertificatesPath string     `yaml:"validation_certificates_path" default:"/validation_roots"`
+	MaxConcurrent              int        `yaml:"max_concurrent" validate:"min=1" default:"8"`
+	Revocation                 Revocation `yaml:"revocation"`
 }
 
 // APIGW holds the datastore configuration

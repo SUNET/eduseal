@@ -48,15 +48,29 @@ type Result struct {
 
 // Client validates sealed PDFs against a directory of trust roots.
 type Client struct {
-	backend string
-	log     *logger.Log
-	roots   *roots
-	slots   chan struct{}
+	backend    string
+	log        *logger.Log
+	roots      *roots
+	slots      chan struct{}
+	revocation *revocationCache
+}
+
+// Option changes how New builds the client.
+type Option func(*Client)
+
+// WithRevocation turns on the revocation check of the sealing certificate. A background poller fetches the OCSP
+// responses and CRLs that the certificate names, every poll interval. Verify only reads what the poller fetched, so it
+// never waits for the network. An answer that is older than maxAge is not used, and the check then soft-fails: the
+// certificate is accepted as if it had no revocation data. Close stops the poller.
+func WithRevocation(pollInterval, maxAge time.Duration) Option {
+	return func(c *Client) {
+		c.revocation = newRevocationCache(pollInterval, maxAge, c.log.New("revocation"))
+	}
 }
 
 // New loads the trust roots from certsPath. It fails when no certificate can be loaded.
 // maxConcurrent caps simultaneous verifications; zero uses a default.
-func New(certsPath, backend string, maxConcurrent int, log *logger.Log) (*Client, error) {
+func New(certsPath, backend string, maxConcurrent int, log *logger.Log, opts ...Option) (*Client, error) {
 	if maxConcurrent <= 0 {
 		maxConcurrent = defaultMaxConcurrentVerifications
 	}
@@ -68,12 +82,27 @@ func New(certsPath, backend string, maxConcurrent int, log *logger.Log) (*Client
 		return nil, err
 	}
 
-	return &Client{
+	c := &Client{
 		backend: backend,
 		log:     log,
 		roots:   r,
 		slots:   make(chan struct{}, maxConcurrent),
-	}, nil
+	}
+
+	for _, opt := range opts {
+		opt(c)
+	}
+
+	return c, nil
+}
+
+// Close stops the revocation poller, if there is one.
+func (v *Client) Close(ctx context.Context) error {
+	if v.revocation == nil {
+		return nil
+	}
+
+	return v.revocation.close(ctx)
 }
 
 // Verify validates a base64 encoded PDF. It returns an error only when ctx ends first.
@@ -137,7 +166,8 @@ func (v *Client) verify(data string) (result Result) {
 
 	// The EKU policy is off (no RequiredEKUs or AllowedEKUs): pyHanko does not enforce it
 	// for the sealing certificate. OCSP responses and CRLs embedded in the signature are applied, so a revoked
-	// signer is rejected. The external lookups stay off (EnableExternalRevocationCheck is false), to avoid network calls.
+	// signer is rejected. External lookups are on only with a revocation cache, and they are answered from that cache,
+	// never from the network, so verifying does not wait for a responder.
 	options := &verify.VerifyOptions{
 		RequireDigitalSignatureKU:     true,
 		ValidateTimestampCertificates: true,
@@ -146,10 +176,17 @@ func (v *Client) verify(data string) (result Result) {
 		EnableExternalRevocationCheck: false,
 	}
 
+	if v.revocation != nil {
+		options.EnableExternalRevocationCheck = true
+		options.HTTPClient = v.revocation.httpClient
+	}
+
 	signers, _ := verify.VerifySignatures(reader, bytes.NewReader(raw), size, options)
 	if len(signers) == 0 {
 		return v.fail("Validation error no signature could be processed")
 	}
+
+	v.trustRevocationAddresses(signers)
 
 	signer := signers[0]
 
@@ -209,6 +246,27 @@ func (v *Client) verify(data string) (result Result) {
 		ModificationLevel: modification,
 		DocMDPOK:          docMDPOK,
 		Backend:           v.backend,
+	}
+}
+
+// trustRevocationAddresses lets the poller fetch the revocation addresses of the certificates that chain to a trusted
+// root. The addresses come from the pdf, so only a certificate that the roots vouch for can name one: anything else
+// would let a caller make this service request any address.
+func (v *Client) trustRevocationAddresses(signers []*verify.Signer) {
+	if v.revocation == nil {
+		return
+	}
+
+	for _, signer := range signers {
+		if !signer.TrustedIssuer {
+			continue
+		}
+
+		for _, cert := range signer.Certificates {
+			if cert.VerifyError == "" {
+				v.revocation.trustCertificate(cert.Certificate)
+			}
+		}
 	}
 }
 
